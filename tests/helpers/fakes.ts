@@ -8,7 +8,7 @@ import {
 } from '../../src/core/state.js';
 import type {
   FillFieldOutcome,
-  FoundContact,
+  FindContactsResult,
   OpenRecordOutcome,
   ReadyState,
   SaveOutcome,
@@ -58,6 +58,10 @@ export class FakeEspo implements SessionBrowserDriver {
   saveClicks = 0;
   fillCalls: Array<{ field: ContactFieldName; value: string }> = [];
   findCalls = 0;
+  /** Simulates a lookup that errors (logout, timeout, malformed response). */
+  lookupFails = false;
+  /** Simulates the browser dying while Save is being clicked. */
+  throwOnSave = false;
   readonly accounts = ['Acme Corp', 'Acme Holdings', 'Globex'];
   private nextId = 1;
 
@@ -150,12 +154,16 @@ export class FakeEspo implements SessionBrowserDriver {
 
   async clickSaveAndVerify(opts: { confirmDuplicate?: boolean } = {}): Promise<SaveOutcome> {
     this.saveClicks += 1;
+    if (this.throwOnSave) throw new Error('Target page, context or browser has been closed');
     if (this.saveMode === 'validation') {
       return { ok: false, outcome: 'validation', error: 'Last Name is required', snapshot: this.snapshot() };
     }
     if (this.saveMode === 'duplicate_once' && !opts.confirmDuplicate) {
       this.duplicateModalOpen = true;
-      return { ok: false, outcome: 'duplicate', duplicateWarning: true, error: 'duplicate', snapshot: this.snapshot() };
+      const duplicateIds = this.records
+        .filter((r) => r.lastName.toLowerCase() === this.fields.lastName.toLowerCase())
+        .map((r) => r.id);
+      return { ok: false, outcome: 'duplicate', duplicateWarning: true, duplicateIds, error: 'duplicate', snapshot: this.snapshot() };
     }
     if (this.saveMode === 'unknown_but_created') {
       this.records.push(this.create());
@@ -186,15 +194,25 @@ export class FakeEspo implements SessionBrowserDriver {
     this.pendingLateRecord = null;
   }
 
-  async findContact(fp: ContactFingerprint): Promise<FoundContact | null> {
+  async findContacts(fp: ContactFingerprint): Promise<FindContactsResult> {
     this.findCalls += 1;
-    const rec = this.records.find(
-      (r) =>
-        r.lastName.toLowerCase() === fp.lastName.toLowerCase() &&
-        r.firstName.toLowerCase() === fp.firstName.toLowerCase() &&
-        r.email === fp.email
-    );
-    return rec ? { id: rec.id, name: `${rec.firstName} ${rec.lastName}`.trim(), email: rec.email } : null;
+    if (this.lookupFails) return { status: 'lookup_failed', error: 'search timed out' };
+    const matches = this.records
+      .filter(
+        (r) =>
+          r.lastName.toLowerCase() === fp.lastName.toLowerCase() &&
+          r.firstName.toLowerCase() === fp.firstName.toLowerCase() &&
+          r.email === fp.email
+      )
+      .map((rec) => ({ id: rec.id, name: `${rec.firstName} ${rec.lastName}`.trim(), email: rec.email }));
+    return matches.length ? { status: 'found', matches } : { status: 'not_found' };
+  }
+
+  /** Adds a record that existed before the session (e.g. another visitor's contact). */
+  seedRecord(firstName: string, lastName: string, email: string): string {
+    const rec = { id: `rec${this.nextId++}`, firstName, lastName, email: email.toLowerCase() };
+    this.records.push(rec);
+    return rec.id;
   }
 
   async openSavedContact(opts: { recordId?: string; name?: string }): Promise<OpenRecordOutcome> {
@@ -208,6 +226,34 @@ export class FakeEspo implements SessionBrowserDriver {
     this.route = 'contact_list';
     this.fields = createEmptyFields();
     return this.snapshot();
+  }
+
+  clicks: string[] = [];
+  typed: string[] = [];
+  async observePage() {
+    return {
+      url: `https://espo.test/#${this.route}`,
+      title: 'EspoCRM',
+      headings: ['Contacts'],
+      elements: [
+        { ref: 'e1', role: 'link', name: 'Account', href: '#Account' },
+        { ref: 'e2', role: 'button', name: 'Save' },
+        { ref: 'e3', role: 'searchbox', name: 'Search' },
+        { ref: 'e4', role: 'textbox', name: 'Last Name' },
+        { ref: 'e5', role: 'checkbox', name: 'Do Not Call' },
+      ],
+    };
+  }
+  async clickElement(el: { role: string; name: string; href?: string }) {
+    this.clicks.push(el.name);
+    const before = `https://espo.test/#${this.route}`;
+    if (el.href === '#Account') this.route = 'other';
+    return { ok: true, urlBefore: before, urlAfter: `https://espo.test/#${this.route}`, changed: el.href === '#Account', headingsAfter: ['Accounts'] };
+  }
+  async typeInto(el: { role: string; name: string }, text: string) {
+    this.typed.push(`${el.name}=${text}`);
+    const url = `https://espo.test/#${this.route}`;
+    return { ok: true, urlBefore: url, urlAfter: url, changed: false, headingsAfter: [], valueAfter: text };
   }
 }
 

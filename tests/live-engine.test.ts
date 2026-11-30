@@ -174,6 +174,73 @@ describe('LiveVoiceEngine', () => {
     expect(h.executed[0]).toEqual({ name: 'fill_contact_field', transcript: 'Stop, change the name to Jon', turn: 2 });
   });
 
+  it('the turnComplete that follows an interruption neither ends a turn nor loses the barge-in speech', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.live.emit(heard('Explain every field'));
+    h.server.live.emit(audio());
+    h.server.live.emit(says('The salutation field is'));
+    h.server.live.emit(heard('Stop. Change the first name'));
+    h.server.live.emit(interrupted());
+    h.server.live.emit(turnComplete()); // Gemini closes the interrupted generation
+    expect(h.log.filter((l) => l === 'end')).toHaveLength(0);
+
+    h.server.live.emit(heard(' to Jon.'));
+    h.server.live.emit(toolCall({ name: 'fill_contact_field', args: { field: 'firstName', value: 'Jon' } }));
+    await waitUntil(() => h.executed.length === 1);
+    expect(h.executed[0]).toEqual({ name: 'fill_contact_field', transcript: 'Stop. Change the first name to Jon.', turn: 2 });
+  });
+
+  it('a tool call after a narration turn continues the previous turn instead of opening a phantom one', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.live.emit(heard('Yes, save it.'));
+    h.server.live.emit(toolCall({ name: 'confirm_contact_details' }));
+    await waitUntil(() => h.server.live.toolResponses.length === 1);
+    h.server.live.emit(audio());
+    h.server.live.emit(says('Sure, saving now.'));
+    h.server.live.emit(turnComplete());
+    // The model keeps going without any new user input:
+    h.server.live.emit(toolCall({ name: 'save_contact' }));
+    await waitUntil(() => h.executed.length === 2);
+    expect(h.executed.map((e) => e.turn)).toEqual([1, 1]);
+    expect(h.state.userTurnSeq).toBe(1);
+  });
+
+  it('closes the exchange if the model never speaks after a tool response', async () => {
+    const h = harness();
+    (h.engine as unknown as { cfg: { followUpTimeoutMs: number } }).cfg.followUpTimeoutMs = 50;
+    await h.engine.start();
+    h.server.live.emit(heard('Open contacts'));
+    h.server.live.emit(toolCall({ name: 'open_contacts_list' }));
+    await waitUntil(() => h.server.live.toolResponses.length === 1);
+    h.server.live.emit(turnComplete());
+    expect(h.log).not.toContain('end');
+    await waitUntil(() => h.log.includes('end'), 1000);
+  });
+
+  it('opens a voice turn from mic energy even before any transcript arrives', async () => {
+    const h = harness();
+    await h.engine.start();
+    const loud = Buffer.alloc(3200);
+    for (let i = 0; i < 1600; i++) loud.writeInt16LE(i % 2 ? 8000 : -8000, i * 2);
+    h.engine.pushAudio(loud);
+    h.server.live.emit(toolCall({ name: 'read_screen_state' }));
+    await waitUntil(() => h.executed.length === 1);
+    expect(h.log[0]).toBe('turn1:audio:∅');
+  });
+
+  it('joins narration and follow-up transcript segments with a space', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.live.emit(heard('Open the form'));
+    h.server.live.emit(audio());
+    h.server.live.emit(says('Opening the form now.'));
+    h.server.live.emit(says("I've opened it."));
+    h.server.live.emit(turnComplete());
+    expect(h.log).toContain("agent:Opening the form now. I've opened it.");
+  });
+
   it('a manual stop drops the rest of the generation and its tool calls until the model finishes', async () => {
     const h = harness();
     await h.engine.start();

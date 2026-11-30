@@ -11,18 +11,18 @@ import { asUntrustedText, toModelPayload, ToolRouter } from '../src/core/tools.j
 import { FakeEspo } from './helpers/fakes.js';
 
 /** Small harness that plays the role of the session: it owns turn bookkeeping. */
-function setup() {
+function setup(clock = { t: 1_000_000 }) {
   const espo = new FakeEspo();
   const state = createInitialSessionState('test');
   const queue = new ActionQueue();
-  const router = new ToolRouter(espo, state, queue, new StuckDetector());
+  const router = new ToolRouter(espo, state, queue, new StuckDetector(), {}, { saveSettleWindowMs: 30_000, now: () => clock.t });
   let n = 0;
   const call = (tool: string, args: Record<string, unknown> = {}) => router.execute(`c${++n}`, tool, args);
   const userSays = (text: string) => {
     state.userTurnSeq += 1;
     state.lastUserTranscript = text;
   };
-  return { espo, state, queue, router, call, userSays };
+  return { espo, state, queue, router, call, userSays, clock };
 }
 
 async function fillJohnSmithAndAsk(h: ReturnType<typeof setup>) {
@@ -199,7 +199,8 @@ describe('idempotent save when the outcome is unknown', () => {
     const first = await h.call('save_contact');
     expect(first.ok).toBe(false);
     expect(first.status).toBe('save_outcome_unknown');
-    expect(first.llm_instruction).toMatch(/Do NOT say it was saved/);
+    h.clock.t += 60_000; // well past the settle window
+    expect(first.llm_instruction).toMatch(/Do NOT say the contact was saved/);
     expect(h.state.uncertainSave).not.toBeNull();
 
     // The backend commits the write late; the user asks to try again.
@@ -352,5 +353,142 @@ describe('StuckDetector', () => {
     sd.recordBlocked();
     sd.recordBlocked();
     expect(sd.check().stuck).toBe(true);
+  });
+});
+
+describe('save idempotency under failure (cross-review findings)', () => {
+  async function confirmedJohn(h: ReturnType<typeof setup>, answer = 'yes') {
+    await fillJohnSmithAndAsk(h);
+    h.userSays(answer);
+    expect((await h.call('confirm_contact_details')).ok).toBe(true);
+  }
+  async function askAndConfirmAgain(h: ReturnType<typeof setup>) {
+    await h.call('request_save_confirmation');
+    h.userSays('yes, try again');
+    await h.call('confirm_contact_details');
+  }
+
+  it('does not retry while an unobserved write may still be in flight ("not found" is not proof)', async () => {
+    const h = setup();
+    h.espo.saveMode = 'unknown_not_created';
+    await confirmedJohn(h);
+    expect((await h.call('save_contact')).status).toBe('save_outcome_unknown');
+
+    h.espo.saveMode = 'normal';
+    h.clock.t += 5_000;
+    await askAndConfirmAgain(h);
+    const tooSoon = await h.call('save_contact');
+    expect(tooSoon.status).toBe('save_outcome_unknown');
+    expect(tooSoon.error).toMatch(/may still be completing/);
+    expect(h.espo.saveClicks).toBe(1);
+
+    h.clock.t += 60_000;
+    await askAndConfirmAgain(h);
+    const later = await h.call('save_contact');
+    expect(later.ok).toBe(true);
+    expect(h.espo.saveClicks).toBe(2);
+  });
+
+  it('a failed lookup never authorizes another Save', async () => {
+    const h = setup();
+    h.espo.saveMode = 'unknown_but_created';
+    h.espo.lookupFails = true;
+    await confirmedJohn(h);
+    const first = await h.call('save_contact');
+    expect(first.status).toBe('save_outcome_unknown');
+    expect(first.error).toMatch(/lookup failed/);
+
+    h.clock.t += 60_000;
+    await askAndConfirmAgain(h);
+    const retry = await h.call('save_contact');
+    expect(retry.status).toBe('save_outcome_unknown');
+    expect(h.espo.saveClicks).toBe(1);
+    expect(h.espo.records).toHaveLength(1);
+    expect(h.state.uncertainSave).not.toBeNull();
+
+    h.espo.lookupFails = false;
+    await askAndConfirmAgain(h);
+    const resolved = await h.call('save_contact');
+    expect(resolved.ok).toBe(true);
+    expect(h.espo.saveClicks).toBe(1);
+  });
+
+  it('never adopts a pre-existing duplicate as the record this save created', async () => {
+    const h = setup();
+    const oldId = h.espo.seedRecord('John', 'Smith', 'john@example.com');
+    h.espo.saveMode = 'duplicate_once';
+    await confirmedJohn(h);
+    const dup = await h.call('save_contact');
+    expect(dup.status).toBe('duplicate_warning');
+    expect(h.state.knownDuplicateIds).toEqual([oldId]);
+
+    h.userSays('Yes, create it anyway');
+    h.espo.saveMode = 'unknown_not_created';
+    const unknown = await h.call('save_contact', { confirmDuplicate: true });
+    expect(unknown.ok).toBe(false);
+    expect(unknown.status).toBe('save_outcome_unknown');
+    expect(unknown.recordId).toBeUndefined();
+    expect(h.state.phase).not.toBe('VERIFIED');
+  });
+
+  it('a browser crash mid-save keeps the attempt on record and is reported as unknown', async () => {
+    const h = setup();
+    h.espo.throwOnSave = true;
+    await confirmedJohn(h);
+    const res = await h.call('save_contact');
+    expect(res.status).toBe('save_outcome_unknown');
+    expect(res.error).toMatch(/browser failed while saving/);
+    expect(h.state.uncertainSave).toMatchObject({ lastName: 'Smith' });
+  });
+
+  it('a record proven to exist but not openable is reported as saved, not as open on screen', async () => {
+    const h = setup();
+    h.espo.saveMode = 'unknown_but_created';
+    h.espo.openSavedContact = async () => ({ ok: false, error: 'The record view did not load', snapshot: h.espo.snapshot() });
+    await confirmedJohn(h);
+    const res = await h.call('save_contact');
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe('saved_not_opened');
+    expect(res.llm_instruction).not.toMatch(/open on screen/);
+  });
+});
+
+describe('generic exploration tools', () => {
+  it('observe then click a navigation link by ref', async () => {
+    const h = setup();
+    const obs = await h.call('observe_page');
+    expect(JSON.stringify(obs.observation)).toContain('e1 link \\"Account\\" -> #Account');
+    const click = await h.call('click_element', { ref: 'e1' });
+    expect(click.ok).toBe(true);
+    expect(h.espo.clicks).toEqual(['Account']);
+  });
+
+  it('refuses to click Save through the generic tool, and unknown refs', async () => {
+    const h = setup();
+    await h.call('observe_page');
+    expect((await h.call('click_element', { ref: 'e2' })).status).toBe('blocked');
+    expect((await h.call('click_element', { ref: 'e99' })).status).toBe('unknown_ref');
+    expect(h.espo.clicks).toEqual([]);
+  });
+
+  it('refuses typing into the Create Contact form but allows list search', async () => {
+    const h = setup();
+    h.userSays('go');
+    await h.call('open_create_contact_form');
+    await h.call('observe_page');
+    expect((await h.call('type_into', { ref: 'e4', text: 'Smith' })).status).toBe('blocked');
+    h.espo.route = 'contact_list';
+    expect((await h.call('type_into', { ref: 'e3', text: 'Smith', submit: true })).ok).toBe(true);
+    expect(h.espo.typed).toEqual(['Search=Smith']);
+  });
+
+  it('a generic click on the Create Contact form cancels a pending save question', async () => {
+    const h = setup();
+    await fillJohnSmithAndAsk(h);
+    await h.call('observe_page');
+    await h.call('click_element', { ref: 'e5' });
+    expect(h.state.saveQuestion).toBeNull();
+    h.userSays('yes');
+    expect((await h.call('confirm_contact_details')).ok).toBe(false);
   });
 });

@@ -42,6 +42,8 @@ export interface VoiceEngineCallbacks {
   onPolicyViolation?: (code: string, detail: string) => void;
   /** The engine cannot continue (e.g. the realtime connection is gone for good). */
   onFatal?: (reason: string) => void;
+  /** Shape of realtime server events, for traces. */
+  onLiveEvent?: (event: string, detail: Record<string, unknown>) => void;
 }
 
 export type ToolCallExecutor = (

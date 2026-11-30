@@ -24,6 +24,9 @@ Guide the user through creating a Contact in EspoCRM and show them the saved rec
 10. Only when the user's NEXT reply is a clear yes: call confirm_contact_details, then save_contact. If they correct something instead, apply it with fill_contact_field and ask again.
 11. If a tool returns blocked, follow its llm_instruction; do not retry the same call in the same turn.
 
+## Exploring beyond the contact workflow
+12a. For anything the dedicated contact tools do not cover (other modules such as Accounts or Opportunities, list searches, tabs), call observe_page, then click_element / type_into with a ref, and narrate what you do. Generic tools only navigate and read; they cannot save or delete.
+
 ## Interruptions
 12. An [INTERRUPT CONTEXT] note describes what actually happened on screen when the user cut in. Say honestly what is and is not saved, answer their question (highlight_and_explain_field helps), apply any correction, and offer to continue from the current step.
 
@@ -60,3 +63,11 @@ export function buildInterruptContextNote(params: {
     'Any pending save question or confirmation has been cancelled. Respond directly to what the user says next.',
   ].join('\n');
 }
+
+/** Extra rules for the realtime (Gemini Live) engine, where the model speaks directly. */
+export const LIVE_PROMPT_ADDENDUM = `
+
+## Realtime voice
+14. You are in a live, full-duplex voice call. When a request needs browser actions, FIRST say a 2–5 word acknowledgement out loud ("Sure, one moment." / "Got it.") and only then call the tools, so the user never waits in silence. The acknowledgement must state intent only, never a result.
+15. The user can talk over you at any time; if they do, stop and respond to what they just said.
+16. Notes in parentheses starting with "(System" come from the application, not the user.`;

@@ -94,8 +94,13 @@ export interface SessionState {
   confirmedFieldsSnapshot: ContactFields | null;
   saveQuestion: SaveQuestion | null;
   duplicateWarnedTurnSeq: number;
-  /** Set when Save was clicked but neither success nor failure could be observed. */
-  uncertainSave: (ContactFingerprint & { attemptedAt: string }) | null;
+  /**
+   * A save attempt without a definitive outcome yet. Recorded before Save is clicked; cleared only
+   * by a definitive outcome or a reconciliation that proves what happened.
+   */
+  uncertainSave: (ContactFingerprint & { attemptedAt: string; excludeIds: string[] }) | null;
+  /** Existing records EspoCRM reported as duplicates of the current form. */
+  knownDuplicateIds: string[];
   domSnapshot: ScreenSnapshot;
   /** Verbatim text of the current user turn; '' when unknown (e.g. audio that failed to transcribe). */
   lastUserTranscript: string;
@@ -145,6 +150,7 @@ export function createInitialSessionState(sessionId: string, url = ''): SessionS
     saveQuestion: null,
     duplicateWarnedTurnSeq: -1,
     uncertainSave: null,
+    knownDuplicateIds: [],
     domSnapshot: createInitialSnapshot(url),
     lastUserTranscript: '',
     agentSpokenSoFar: '',

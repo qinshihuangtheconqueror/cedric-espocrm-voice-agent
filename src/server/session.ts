@@ -423,6 +423,9 @@ export class DemoSession {
         this.pushTrace({ kind: 'guard', name: code, detail, ok: false });
         this.trace.write({ kind: 'policy_violation', code, detail });
       },
+      onLiveEvent: (event, detail) => {
+        this.trace.write({ kind: 'live.event', event, ...detail });
+      },
       onFatal: (reason) => {
         this.log.error('Voice engine failed', { reason });
         if (this.mode === 'live' && !this.closed) {
@@ -482,11 +485,17 @@ export class DemoSession {
     this.state.droppedActions = droppedActions;
     this.metrics.markInterrupted();
 
+    const heard = spokenSoFar?.trim() ?? '';
     const savedQuestion = this.state.saveQuestion;
     invalidateConfirmation(this.state, 'INTERRUPTED');
-    if (!agentWasWorking && savedQuestion) this.state.saveQuestion = savedQuestion;
+    // Keep the save question if the agent had finished working, or if what the user heard before
+    // cutting in already contained the read-back and the question itself (common in live voice:
+    // the user answers "yes" over the last syllables). The values stay hash-bound either way.
+    const lastName = this.state.domSnapshot.fields.lastName.trim().toLowerCase();
+    const questionHeard =
+      Boolean(savedQuestion) && /\bsave\b[^.!?]*\?/i.test(heard) && (!lastName || heard.toLowerCase().includes(lastName));
+    if (savedQuestion && (!agentWasWorking || questionHeard)) this.state.saveQuestion = savedQuestion;
 
-    const heard = spokenSoFar?.trim() ?? '';
     this.sendJson({ type: 'voice.interrupted', epoch: newEpoch, droppedActions, spokenSoFar: heard });
     this.pushTrace({
       kind: 'interrupt',

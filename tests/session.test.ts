@@ -282,3 +282,56 @@ describe('DemoSession voice modes', () => {
     expect(socket.events('error').filter((e) => e.code === 'BAD_EVENT')).toHaveLength(2);
   });
 });
+
+describe('save question across a realtime barge-in', () => {
+  async function liveSessionWithQuestion() {
+    const socket = new FakeSocket();
+    const espo = new FakeEspo();
+    let cbs!: import('../src/voice/engine.js').VoiceEngineCallbacks;
+    const session = new DemoSession(socket, {
+      driver: espo,
+      greeting: null,
+      initialTts: 'none',
+      initialMode: 'live',
+      createEngine: (args) => {
+        cbs = args.callbacks;
+        return {
+          kind: 'live',
+          start: async () => {},
+          isTurnActive: () => false,
+          submitText: async () => {},
+          submitAudio: async () => {},
+          injectContext: () => {},
+          cancelOutput: () => [],
+          setTtsProvider: () => {},
+          speakStandalone: () => {},
+          seedTranscript: () => {},
+          stop: async () => {},
+        };
+      },
+    });
+    sessions.push(session);
+    await session.init();
+    const state = session.getStateForTest();
+    espo.route = 'contact_create';
+    espo.fields.lastName = 'Thornberry';
+    state.domSnapshot = espo.snapshot();
+    state.userTurnSeq = 2;
+    state.saveQuestion = { turnSeq: 2, hash: 'h', summary: 'Last name: Thornberry' };
+    return { cbs: () => cbs, state };
+  }
+
+  it('keeps the question when the user had already heard the read-back and the question', async () => {
+    const t = await liveSessionWithQuestion();
+    t.cbs().onServerInterrupted?.('First name: Jon; Last name: Thornberry. Shall I save this contact?');
+    await sleep(20);
+    expect(t.state.saveQuestion?.turnSeq).toBe(2);
+  });
+
+  it('drops the question when the user cut in before hearing it', async () => {
+    const t = await liveSessionWithQuestion();
+    t.cbs().onServerInterrupted?.('First name: Jon; Last name');
+    await sleep(20);
+    expect(t.state.saveQuestion).toBeNull();
+  });
+});

@@ -58,13 +58,14 @@ async function main() {
     created.push(saved.recordId);
 
     const fp = fingerprintOf({ ...saved.snapshot.fields, firstName: first, lastName: last, email });
-    const found = await step('findContact (background tab)', () => driver.findContact(fp));
-    assert.equal(found?.id, saved.recordId);
+    const found = await step('findContacts (background tab)', () => driver.findContacts(fp));
+    assert.ok(found.status === 'found' && found.matches.some((m) => m.id === saved.recordId), JSON.stringify(found));
 
     await fill();
     const dup = await step('save identical contact -> duplicate warning', () => driver.clickSaveAndVerify());
     if (dup.outcome === 'duplicate') {
       assert.ok(dup.snapshot.duplicateModalOpen, 'duplicate modal should be visible');
+      assert.ok(dup.duplicateIds?.includes(saved.recordId!), `409 payload ids ${JSON.stringify(dup.duplicateIds)}`);
       const forced = await step('confirm duplicate', () => driver.clickSaveAndVerify({ confirmDuplicate: true }));
       assert.equal(forced.outcome, 'saved', forced.error);
       created.push(forced.recordId!);
@@ -73,10 +74,10 @@ async function main() {
       if (dup.recordId) created.push(dup.recordId);
     }
 
-    const missing = await step('findContact for a non-existent contact', () =>
-      driver.findContact({ firstName: 'No', lastName: `Body${suffix}`, email: `nobody.${suffix}@example.com` })
+    const missing = await step('findContacts for a non-existent contact', () =>
+      driver.findContacts({ firstName: 'No', lastName: `Body${suffix}`, email: `nobody.${suffix}@example.com` })
     );
-    assert.equal(missing, null);
+    assert.equal(missing.status, 'not_found');
 
     console.log('\nDRIVER SMOKE PASSED');
   } finally {

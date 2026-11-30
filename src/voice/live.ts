@@ -1,6 +1,7 @@
 import {
   GoogleGenAI,
   Modality,
+  StartSensitivity,
   type Content,
   type FunctionCall,
   type FunctionResponse,
@@ -10,7 +11,7 @@ import {
 import { envConfig } from '../common/config.js';
 import { createLogger, type Logger } from '../common/logger.js';
 import type { TtsProvider } from '../core/events.js';
-import { SYSTEM_PROMPT } from '../core/prompt.js';
+import { LIVE_PROMPT_ADDENDUM, SYSTEM_PROMPT } from '../core/prompt.js';
 import type { SessionState } from '../core/state.js';
 import { GEMINI_FUNCTION_DECLARATIONS, toModelPayload } from '../core/tools.js';
 import type { ToolCallExecutor, VoiceEngine, VoiceEngineCallbacks } from './engine.js';
@@ -37,6 +38,27 @@ export interface LiveEngineConfig {
   /** ...but never longer than this. */
   consentSettleMaxMs: number;
   maxReconnects: number;
+  /**
+   * Server VAD: silence that ends a user turn. Undefined = the model's default, which in the live
+   * voice test did not cut users off between sentences (800 ms did).
+   */
+  silenceDurationMs?: number;
+  /** If the model owes a reply after a tool response but stays silent this long, close the turn. */
+  followUpTimeoutMs: number;
+}
+
+/** Mic frames above this RMS (int16 scale) count as the user speaking (server-side energy check). */
+const USER_VOICE_RMS = 600;
+
+function pcmRms(pcm: Buffer): number {
+  const samples = Math.floor(pcm.length / 2);
+  if (samples === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples; i++) {
+    const v = pcm.readInt16LE(i * 2);
+    sum += v * v;
+  }
+  return Math.sqrt(sum / samples);
 }
 
 export function defaultLiveConfig(): LiveEngineConfig {
@@ -47,6 +69,7 @@ export function defaultLiveConfig(): LiveEngineConfig {
     consentSettleMs: 450,
     consentSettleMaxMs: 1500,
     maxReconnects: 3,
+    followUpTimeoutMs: 5000,
   };
 }
 
@@ -67,14 +90,19 @@ const LIVE_AUDIO_OUT_RATE = 24_000;
 
 /** One user utterance and the agent's response to it. */
 interface Exchange {
-  /** Who started it: the user by voice or text, or the engine itself (greeting, correction). */
-  origin: 'audio' | 'text' | 'internal' | null;
+  /**
+   * Who started it: the user by voice or text, the engine itself (greeting, correction), or nobody
+   * new — the model continuing its previous answer (e.g. a tool call after a narration turn).
+   */
+  origin: 'audio' | 'text' | 'internal' | 'continuation' | null;
   userText: string;
   committed: boolean;
   agentText: string;
   /** Agent audio/text has started for this exchange. */
   hadOutput: boolean;
   toolResponses: number;
+  /** Tool responses were sent and the model has not spoken since: it owes a follow-up. */
+  awaitingFollowUp: boolean;
 }
 
 const freshExchange = (): Exchange => ({
@@ -84,6 +112,7 @@ const freshExchange = (): Exchange => ({
   agentText: '',
   hadOutput: false,
   toolResponses: 0,
+  awaitingFollowUp: false,
 });
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -128,6 +157,12 @@ export class LiveVoiceEngine implements VoiceEngine {
   private plannedCalls: string[] = [];
   private readonly cancelledIds = new Set<string>();
   private serverInterrupting = false;
+  /** Gemini sends a turnComplete for the generation it just interrupted; it closes nothing new. */
+  private swallowNextTurnComplete = false;
+  /** Did the user speak or type since the last exchange ended? Only then can a new turn start. */
+  private userInputSinceTurnEnd = false;
+  private lastUserVoiceAt = 0;
+  private followUpTimer: NodeJS.Timeout | null = null;
   private turnWaiters: Array<() => void> = [];
   private connectedAt = 0;
 
@@ -206,11 +241,19 @@ export class LiveVoiceEngine implements VoiceEngine {
           model,
           config: {
             responseModalities: [Modality.AUDIO],
-            systemInstruction: SYSTEM_PROMPT,
+            systemInstruction: SYSTEM_PROMPT + LIVE_PROMPT_ADDENDUM,
             speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: this.cfg.voiceName } } },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
             tools: [{ functionDeclarations: GEMINI_FUNCTION_DECLARATIONS }],
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                // Fast to notice the user starting to talk (barge-in). End-of-turn timing keeps the
+                // model's defaults: tighter settings cut users off at the pause between sentences.
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                ...(this.cfg.silenceDurationMs ? { silenceDurationMs: this.cfg.silenceDurationMs } : {}),
+              },
+            },
             sessionResumption: this.resumeHandle ? { handle: this.resumeHandle } : {},
             contextWindowCompression: { slidingWindow: {} },
           },
@@ -287,6 +330,10 @@ export class LiveVoiceEngine implements VoiceEngine {
 
   pushAudio(pcm16k: Buffer): void {
     if (!this.ready || !this.session || pcm16k.length === 0) return;
+    if (pcmRms(pcm16k) > USER_VOICE_RMS) {
+      this.userInputSinceTurnEnd = true;
+      this.lastUserVoiceAt = Date.now();
+    }
     this.session.sendRealtimeInput({ audio: { data: pcm16k.toString('base64'), mimeType: LIVE_AUDIO_IN_MIME } });
   }
 
@@ -301,6 +348,7 @@ export class LiveVoiceEngine implements VoiceEngine {
     this.ex = freshExchange();
     this.ex.origin = 'text';
     this.ex.userText = text;
+    this.userInputSinceTurnEnd = true;
     this.commitUserTurn();
     const done = this.nextTurnEnd();
     if (this.ready && this.session) this.session.sendRealtimeInput({ text });
@@ -360,6 +408,7 @@ export class LiveVoiceEngine implements VoiceEngine {
 
   /** Test hook: feeds a server message as if it came from the socket. */
   handleMessage(msg: LiveServerMessage): void {
+    this.traceServerMessage(msg);
     const update = msg.sessionResumptionUpdate;
     if (update?.resumable && update.newHandle) this.resumeHandle = update.newHandle;
     if (msg.goAway) this.log.info('Live server will close soon', { timeLeft: msg.goAway.timeLeft });
@@ -391,6 +440,7 @@ export class LiveVoiceEngine implements VoiceEngine {
 
   private onUserSpeech(text: string): void {
     this.lastUserSpeechAt = Date.now();
+    this.userInputSinceTurnEnd = true;
     if (this.ex.hadOutput) {
       // The agent is already answering: this is new speech (a barge-in), not a late chunk.
       this.carryUserText += text;
@@ -409,7 +459,13 @@ export class LiveVoiceEngine implements VoiceEngine {
 
   /** Commits the user's turn exactly once, before the agent's first output or tool of the exchange. */
   private commitUserTurn(): void {
-    if (this.ex.committed || this.ex.origin === 'internal') return;
+    if (this.ex.committed || this.ex.origin === 'internal' || this.ex.origin === 'continuation') return;
+    if (!this.ex.origin && !this.userInputSinceTurnEnd) {
+      // The model is continuing its previous answer (e.g. a tool call after a narration turn):
+      // nobody new spoke, so this must not open a user turn.
+      this.ex.origin = 'continuation';
+      return;
+    }
     this.ex.committed = true;
     const kind = this.ex.origin === 'text' ? 'text' : 'audio';
     this.ex.origin = kind;
@@ -425,6 +481,7 @@ export class LiveVoiceEngine implements VoiceEngine {
     if (this.dropOutput) return;
     this.beginOutput();
     this.ex.hadOutput = true;
+    this.clearFollowUpWait();
     this.cb.onAudioChunk?.(pcm, this.currentEpoch, LIVE_AUDIO_OUT_RATE);
   }
 
@@ -432,7 +489,10 @@ export class LiveVoiceEngine implements VoiceEngine {
     if (this.dropOutput) return;
     this.beginOutput();
     this.ex.hadOutput = true;
-    this.ex.agentText += text;
+    this.clearFollowUpWait();
+    // Transcript segments of a narration and its post-tool follow-up arrive without a separator.
+    const needsSpace = /[.!?,]$/.test(this.ex.agentText) && !/^\s/.test(text);
+    this.ex.agentText += needsSpace ? ` ${text}` : text;
     this.cb.onAgentPartial?.(text, this.currentEpoch);
   }
 
@@ -441,6 +501,7 @@ export class LiveVoiceEngine implements VoiceEngine {
     const wasDropping = this.dropOutput;
     this.dropOutput = false;
     this.generationOpen = false;
+    this.swallowNextTurnComplete = true;
     this.ex = freshExchange();
     this.ex.origin = 'audio';
     this.ex.userText = this.carryUserText;
@@ -455,16 +516,44 @@ export class LiveVoiceEngine implements VoiceEngine {
   }
 
   private onTurnComplete(): void {
+    if (this.swallowNextTurnComplete && !this.ex.hadOutput && this.ex.toolResponses === 0) {
+      // Closing marker of the interrupted generation: the barge-in exchange is still open.
+      this.swallowNextTurnComplete = false;
+      return;
+    }
+    this.swallowNextTurnComplete = false;
     if (this.dropOutput) {
       this.dropOutput = false;
       this.generationOpen = false;
       this.startNextExchange();
       return;
     }
-    // Some models end the tool-call turn and speak the result in a follow-up turn.
-    if (this.ex.toolResponses > 0 && !this.ex.hadOutput) return;
+    // The model owes a reply to tool results (some models end the tool-call turn first and speak
+    // in a follow-up generation). Keep the exchange open; close it if the reply never comes.
     if (this.toolsRunning > 0) return;
+    if (this.ex.awaitingFollowUp) {
+      if (!this.followUpTimer) {
+        this.followUpTimer = setTimeout(() => {
+          this.followUpTimer = null;
+          if (this.ex.awaitingFollowUp && !this.closed) {
+            this.ex.awaitingFollowUp = false;
+            this.finishExchange();
+          }
+        }, this.cfg.followUpTimeoutMs);
+        this.followUpTimer.unref?.();
+      }
+      return;
+    }
+    this.finishExchange();
+  }
 
+  private clearFollowUpWait(): void {
+    this.ex.awaitingFollowUp = false;
+    if (this.followUpTimer) clearTimeout(this.followUpTimer);
+    this.followUpTimer = null;
+  }
+
+  private finishExchange(): void {
     const text = this.ex.agentText.trim();
     const origin = this.ex.origin;
     this.generationOpen = false;
@@ -483,6 +572,8 @@ export class LiveVoiceEngine implements VoiceEngine {
   }
 
   private startNextExchange(): void {
+    // Speech that started right before the turn ended still belongs to the user's next turn.
+    this.userInputSinceTurnEnd = Boolean(this.carryUserText) || Date.now() - this.lastUserVoiceAt < 300;
     this.ex = freshExchange();
     if (this.carryUserText) {
       this.ex.origin = 'audio';
@@ -523,6 +614,7 @@ export class LiveVoiceEngine implements VoiceEngine {
     }
     this.plannedCalls = [];
     this.ex.toolResponses += responses.length;
+    this.ex.awaitingFollowUp = true;
     if (this.ready && this.session) this.session.sendToolResponse({ functionResponses: responses });
   }
 
@@ -543,6 +635,27 @@ export class LiveVoiceEngine implements VoiceEngine {
     const waiters = this.turnWaiters;
     this.turnWaiters = [];
     for (const w of waiters) w();
+  }
+
+  /** Records the shape of every server message (not audio bytes) for failure diagnosis. */
+  private traceServerMessage(msg: LiveServerMessage): void {
+    if (!this.cb.onLiveEvent) return;
+    const sc = msg.serverContent;
+    const events: string[] = [];
+    if (msg.setupComplete) events.push('setupComplete');
+    if (sc?.inputTranscription?.text) events.push('inputTranscription');
+    if (sc?.outputTranscription?.text) events.push('outputTranscription');
+    if (sc?.modelTurn?.parts?.some((p) => p.inlineData)) events.push('audio');
+    if (sc?.interrupted) events.push('interrupted');
+    if (sc?.generationComplete) events.push('generationComplete');
+    if (sc?.turnComplete) events.push('turnComplete');
+    if (msg.toolCall) events.push(`toolCall:${msg.toolCall.functionCalls?.map((f) => f.name).join(',')}`);
+    if (msg.toolCallCancellation) events.push('toolCallCancellation');
+    if (msg.goAway) events.push('goAway');
+    if (msg.usageMetadata) events.push('usage');
+    // Audio chunks are frequent; only their first occurrence per exchange is interesting.
+    if (events.length === 1 && (events[0] === 'audio' || events[0] === 'outputTranscription') && this.ex.hadOutput) return;
+    if (events.length) this.cb.onLiveEvent(events.join('+'), { origin: this.ex.origin, committed: this.ex.committed });
   }
 
   /** Diagnostics. */
