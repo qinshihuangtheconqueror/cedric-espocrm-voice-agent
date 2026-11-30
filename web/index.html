@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cedric × EspoCRM — Live Voice AI Onboarding Agent</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <!-- Lobby Phase -->
+    <main id="lobby" class="lobby active">
+      <div class="lobby-card">
+        <div class="orb-wrap">
+          <div id="lobby-orb" class="orb"></div>
+        </div>
+        <div class="pill-badge">CEDRIC CHALLENGE PROTOTYPE · ESPOCRM LIVE DEMO</div>
+        <h1>Interactive Voice Agent for EspoCRM</h1>
+        <p class="subtitle">
+          Watch Cedric navigate live EspoCRM via Playwright CDP screencast, verify every DOM field in real time,
+          and pause cleanly whenever you interrupt before Save.
+        </p>
+
+        <div class="lobby-grid">
+          <div class="feature-item">
+            <strong>1. Talk to it</strong>
+            <span>Ask how to create a contact and watch the animated cursor guide the CRM.</span>
+          </div>
+          <div class="feature-item">
+            <strong>2. Complete the task</strong>
+            <span>Give contact details, confirm aloud, and inspect the saved record view.</span>
+          </div>
+          <div class="feature-item">
+            <strong>3. Interrupt it</strong>
+            <span>Correct a name before Save or ask a mid-flow question anytime.</span>
+          </div>
+        </div>
+
+        <div class="lobby-controls">
+          <label class="select-label">
+            <span>Voice Output</span>
+            <select id="lobby-tts-select">
+              <option value="gemini" selected>Gemini Studio Voice (Aoede · Natural)</option>
+              <option value="browser">Browser Instant Voice (Low Latency)</option>
+              <option value="none">Silent / Text Only</option>
+            </select>
+          </label>
+          <button id="start-btn" class="primary-btn">Start Live Demo</button>
+        </div>
+
+        <p class="hint">
+          Tip: Headphones are recommended for hands-free full-duplex barge-in. A Push-to-Talk &amp; Text bar are also built in.
+        </p>
+      </div>
+    </main>
+
+    <!-- Active Split-Screen Room -->
+    <main id="room" class="room">
+      <section id="stage" class="stage">
+        <div class="browser-bar">
+          <div class="traffic-dots">
+            <span></span><span></span><span></span>
+          </div>
+          <div class="url-pill">
+            <span id="route-tag" class="route-tag">connecting</span>
+            <span id="crm-url" class="url-text">https://demo.us.espocrm.com/</span>
+          </div>
+          <span class="interactive-hint">Live Chromium · Click canvas to interact</span>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="crm-canvas" width="1280" height="720" tabindex="0"></canvas>
+          <div id="canvas-loading" class="canvas-loading">
+            <div class="spinner"></div>
+            <p>Connecting to live EspoCRM Chromium session...</p>
+          </div>
+        </div>
+      </section>
+
+      <aside id="panel" class="panel">
+        <header class="panel-header">
+          <div class="agent-id">
+            <div id="voice-orb" class="orb orb-sm"></div>
+            <div>
+              <div class="agent-name">Cedric</div>
+              <div id="status-badge" class="status-badge">Connecting...</div>
+            </div>
+          </div>
+          <div class="header-actions">
+            <select id="tts-select" title="Voice output engine">
+              <option value="gemini">Gemini Aoede</option>
+              <option value="browser">Browser TTS</option>
+              <option value="none">Muted</option>
+            </select>
+            <button id="reset-btn" class="ghost-btn" title="Reset EspoCRM workflow">Reset</button>
+          </div>
+        </header>
+
+        <section id="transcript-feed" class="transcript-feed" aria-live="polite"></section>
+
+        <details class="inspector" open>
+          <summary>
+            <span>Live DOM State &amp; Guard</span>
+            <span id="confirm-lock-pill" class="lock-pill unlocked">UNCONFIRMED</span>
+          </summary>
+          <div class="inspector-body">
+            <div id="dom-fields" class="dom-fields"></div>
+            <div id="trace-list" class="trace-list"></div>
+          </div>
+        </details>
+
+        <footer class="control-bar">
+          <div class="quick-prompts">
+            <button class="chip" data-prompt="Show me how to create a new contact">Guide me</button>
+            <button class="chip" data-prompt="Fill in John Smith, email john.smith@cedric.io, phone 555-0192">Fill John Smith</button>
+            <button class="chip" data-prompt="Wait, change the first name to Jon without an H">Interrupt: Jon</button>
+            <button class="chip" data-prompt="What is the Accounts field for?">Ask mid-flow</button>
+            <button class="chip" data-prompt="Yes, looks good, please save it">Confirm &amp; Save</button>
+          </div>
+
+          <form id="text-form" class="text-form">
+            <input
+              id="text-input"
+              type="text"
+              placeholder="Speak or type / interrupt Cedric..."
+              autocomplete="off"
+            />
+            <button type="submit" class="send-btn">Send</button>
+          </form>
+
+          <div class="voice-buttons">
+            <button id="mic-btn" class="mic-btn off">Mic: Off</button>
+            <button id="ptt-btn" class="ptt-btn">Hold to Talk</button>
+            <button id="interrupt-btn" class="stop-btn">Interrupt</button>
+          </div>
+          <div id="mic-status" class="mic-status">Mic idle · Type or enable mic</div>
+        </footer>
+      </aside>
+    </main>
+
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>
