@@ -105,6 +105,8 @@ interface Exchange {
   awaitingFollowUp: boolean;
   /** When the agent's first audio/text of this exchange arrived (0 = not yet). */
   outputStartedAt: number;
+  /** Speech the user overlapped with the agent's previous answer (context only, never consent). */
+  overheard: string;
 }
 
 const freshExchange = (): Exchange => ({
@@ -116,6 +118,7 @@ const freshExchange = (): Exchange => ({
   toolResponses: 0,
   awaitingFollowUp: false,
   outputStartedAt: 0,
+  overheard: '',
 });
 
 /**
@@ -394,8 +397,8 @@ export class LiveVoiceEngine implements VoiceEngine {
   private sendInternalPrompt(text: string, epoch: number): void {
     this.currentEpoch = epoch;
     // User speech not yet answered must survive the engine's own prompt (it starts the next turn).
-    if (!this.ex.committed && this.ex.origin === 'audio' && this.ex.userText) {
-      this.carryUserText = this.ex.userText + this.carryUserText;
+    if (!this.ex.committed && this.ex.origin === 'audio' && (this.ex.userText || this.ex.overheard)) {
+      this.carryUserText = this.ex.overheard + this.ex.userText + this.carryUserText;
     }
     this.ex = freshExchange();
     this.ex.origin = 'internal';
@@ -509,7 +512,11 @@ export class LiveVoiceEngine implements VoiceEngine {
     this.ex.committed = true;
     const kind = this.ex.origin === 'text' ? 'text' : 'audio';
     this.ex.origin = kind;
-    this.cb.onUserTurnStart({ kind, transcript: this.ex.userText.trim() || null }, this.currentEpoch);
+    const overheard = this.ex.overheard.trim();
+    this.cb.onUserTurnStart(
+      { kind, transcript: this.ex.userText.trim() || null, ...(overheard ? { overheard } : {}) },
+      this.currentEpoch
+    );
   }
 
   private beginOutput(): void {
@@ -617,13 +624,18 @@ export class LiveVoiceEngine implements VoiceEngine {
     }
   }
 
+  /**
+   * Opens the next exchange after the agent finished its answer WITHOUT being interrupted. Speech
+   * the user produced over that answer was not acted on by the model as a barge-in, and may have
+   * been said before the user heard the end (e.g. "okay" over the read-back): it becomes context
+   * for the next turn, but not part of the words consent is judged on.
+   */
   private startNextExchange(): void {
-    // Speech that started right before the turn ended still belongs to the user's next turn.
     this.userInputSinceTurnEnd = Boolean(this.carryUserText) || Date.now() - this.lastUserVoiceAt < 300;
     this.ex = freshExchange();
     if (this.carryUserText) {
       this.ex.origin = 'audio';
-      this.ex.userText = this.carryUserText;
+      this.ex.overheard = this.carryUserText;
       this.carryUserText = '';
     }
   }

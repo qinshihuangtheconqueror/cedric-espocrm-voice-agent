@@ -411,3 +411,49 @@ describe('a spoken re-ask re-dates the save question', () => {
     expect(t.state.saveQuestion?.turnSeq).toBe(5);
   });
 });
+
+describe('a full spoken read-back records the save question even without the tool', () => {
+  it('records it when every on-screen value and the question were said', async () => {
+    const socket = new FakeSocket();
+    const espo = new FakeEspo();
+    let cbs!: import('../src/voice/engine.js').VoiceEngineCallbacks;
+    const session = new DemoSession(socket, {
+      driver: espo,
+      greeting: null,
+      initialTts: 'none',
+      initialMode: 'live',
+      createEngine: (args) => {
+        cbs = args.callbacks;
+        return {
+          kind: 'live',
+          start: async () => {},
+          isTurnActive: () => false,
+          submitText: async () => {},
+          submitAudio: async () => {},
+          injectContext: () => {},
+          cancelOutput: () => [],
+          setTtsProvider: () => {},
+          speakStandalone: () => {},
+          seedTranscript: () => {},
+          stop: async () => {},
+        };
+      },
+    });
+    sessions.push(session);
+    await session.init();
+    const state = session.getStateForTest();
+    espo.route = 'contact_create';
+    espo.fields.firstName = 'Jon';
+    espo.fields.lastName = 'Thornberry';
+    espo.fields.email = 'jon@example.com';
+    state.domSnapshot = espo.snapshot();
+    state.userTurnSeq = 4;
+    expect(state.saveQuestion).toBeNull();
+
+    cbs.onAgentText('I have Jon Thornberry. Shall I save this contact?', state.epoch); // email missing
+    expect(state.saveQuestion).toBeNull();
+
+    cbs.onAgentText('Jon Thornberry, email jon at example dot com. Shall I save this contact?', state.epoch);
+    expect(state.saveQuestion).toMatchObject({ turnSeq: 4, summary: 'First name: Jon; Last name: Thornberry; Email: jon@example.com' });
+  });
+});

@@ -239,11 +239,12 @@ async function run(url: string): Promise<string | null> {
   assert.equal(c.snapshot?.fields?.firstName, 'Jon', `firstName=${c.snapshot?.fields?.firstName}`);
 
   console.log('\n--- 4. Voice: confirm and save ---');
+  // React like a person: say yes only after HEARING the agent ask whether to save.
+  const lastAgentLine = () =>
+    String([...c.log].reverse().find((m) => m.type === 'transcript' && m.role === 'agent' && m.final)?.text ?? '');
   for (let attempt = 0; attempt < 4 && c.phase !== 'VERIFIED'; attempt++) {
-    const dup = c.log.some((m) => m.type === 'tool.event' && /duplicate/i.test(String(m.note ?? '')));
-    await c.sayAndWait(
-      c.awaitingSaveAnswer || dup ? 'Yes, save it.' : 'That is everything. Please read it back to me so I can confirm.'
-    );
+    const asked = /\bsave\b[^.!?]*\?/i.test(lastAgentLine()) || /duplicate/i.test(lastAgentLine());
+    await c.sayAndWait(asked ? 'Yes, save it.' : 'That is everything. Please read it back to me so I can confirm.');
   }
   assert.equal(c.phase, 'VERIFIED', 'expected the contact to be saved by voice');
   const saved = c.snapshot?.savedRecord;

@@ -152,6 +152,32 @@ export function defaultEngineConfig(): EngineModelConfig {
   };
 }
 
+let defaultModelClient: ModelClient | null = null;
+
+/** One Gemini client per process, so per-process caches (acknowledgement clips) are shared. */
+function sharedModelClient(): ModelClient {
+  defaultModelClient ??= new GoogleGenAI({ apiKey: envConfig.GEMINI_API_KEY, httpOptions: { apiVersion: 'v1beta' } }).models;
+  return defaultModelClient;
+}
+
+const ackCaches = new WeakMap<ModelClient, Map<string, AckClipCache>>();
+
+/**
+ * Acknowledgement clips are identical for every session with the same voice: synthesize them once
+ * per process (per model client), not once per session — each warm-up costs several TTS calls.
+ */
+function sharedAckCache(
+  model: ModelClient,
+  key: string,
+  synthesize: (text: string) => Promise<Buffer | null>
+): AckClipCache {
+  let byKey = ackCaches.get(model);
+  if (!byKey) ackCaches.set(model, (byKey = new Map()));
+  let cache = byKey.get(key);
+  if (!cache) byKey.set(key, (cache = new AckClipCache(synthesize)));
+  return cache;
+}
+
 export interface HybridEngineDeps {
   getState: () => SessionState;
   executeTool: ToolCallExecutor;
@@ -198,11 +224,11 @@ export class HybridVoiceEngine implements VoiceEngine {
     this.cfg = { ...defaultEngineConfig(), ...deps.config };
     this.tts = deps.tts;
     this.log = deps.logger ?? logger;
-    this.model =
-      deps.model ??
-      new GoogleGenAI({ apiKey: envConfig.GEMINI_API_KEY, httpOptions: { apiVersion: 'v1beta' } }).models;
+    this.model = deps.model ?? sharedModelClient();
     this.preferredModel = this.cfg.textModel;
-    this.acks = new AckClipCache((text) => this.synthesizeGeminiTts(text, AbortSignal.timeout(20_000)));
+    this.acks = sharedAckCache(this.model, `${this.cfg.voiceName}|${this.cfg.ttsModels.join(',')}`, (text) =>
+      this.synthesizeGeminiTts(text, AbortSignal.timeout(20_000))
+    );
     this.warmAcks();
   }
 

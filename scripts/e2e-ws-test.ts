@@ -108,7 +108,11 @@ async function runScenarios(url: string): Promise<string | null> {
   await c.say('Can you show me how to create a new contact?');
   assert.ok(['contact_list', 'contact_create'].includes(c.snapshot?.route), `route=${c.snapshot?.route}`);
   assert.ok(c.jpegFrames > 0, 'expected screencast frames');
-  assert.ok(c.wavClips > 0, 'expected at least one Gemini TTS clip');
+  // Speech must come out: a Gemini TTS clip, or the browser-speech fallback when TTS is unavailable
+  // (e.g. the key's TTS quota is exhausted, which the fallback exists for).
+  const browserSpeech = c.log.filter((m) => m.type === 'voice.speak').length;
+  assert.ok(c.wavClips > 0 || browserSpeech > 0, 'expected the agent to speak (Gemini TTS or browser fallback)');
+  console.log(`  [VOICE]  Gemini TTS clips=${c.wavClips}, browser-speech fallbacks=${browserSpeech}`);
   c.send({ type: 'set_tts', tts: 'none' });
 
   console.log('\n--- Scenario 2: details -> filled and verified, not saved ---');
@@ -158,7 +162,7 @@ async function runScenarios(url: string): Promise<string | null> {
 async function main() {
   const server = spawn(process.execPath, ['dist/server/server.js'], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(PORT), DEFAULT_TTS: 'gemini', TRACES_ENABLED: 'true' },
+    env: { ...process.env, PORT: String(PORT), DEFAULT_TTS: 'gemini', DEFAULT_VOICE_MODE: 'hybrid', TRACES_ENABLED: 'true' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   server.stderr?.on('data', (d) => process.stderr.write(`[SERVER] ${d}`));

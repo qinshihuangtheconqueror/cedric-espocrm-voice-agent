@@ -18,7 +18,18 @@ export interface VoiceEngineCallbacks {
    * not known yet (audio). Turn bookkeeping (turn counter, transcript used by the save gate) MUST
    * happen here, so it is ordered before any tool call of that turn.
    */
-  onUserTurnStart: (input: { kind: 'text' | 'audio'; transcript: string | null }, epoch: number) => void;
+  onUserTurnStart: (
+    input: {
+      kind: 'text' | 'audio';
+      transcript: string | null;
+      /**
+       * Words the user said OVER the agent while it kept talking (no interruption). Shown and given
+       * to the model as context, but never part of `transcript`, which is what consent is judged on.
+       */
+      overheard?: string;
+    },
+    epoch: number
+  ) => void;
   /** The transcript of the current user turn became known or grew (late transcription). */
   onUserTranscript: (text: string, epoch: number) => void;
   onAgentText: (text: string, epoch: number) => void;

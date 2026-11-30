@@ -29,7 +29,7 @@ const PROMPTS = [
 async function main() {
   const server = spawn(process.execPath, ['dist/server/server.js'], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(PORT), DEFAULT_TTS: 'gemini' },
+    env: { ...process.env, PORT: String(PORT), DEFAULT_TTS: 'gemini', DEFAULT_VOICE_MODE: 'hybrid' },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   try {

@@ -17,7 +17,7 @@ import {
   type TtsProvider,
   type VoiceMode,
 } from '../core/events.js';
-import { invalidateConfirmation, StuckDetector } from '../core/guard.js';
+import { buildReadBackSummary, invalidateConfirmation, StuckDetector } from '../core/guard.js';
 import { buildInterruptContextNote } from '../core/prompt.js';
 import { computeFormHash, createInitialSessionState, type SessionState, type TraceEntry } from '../core/state.js';
 import { ToolRouter, type IBrowserDriver, type ToolEvent } from '../core/tools.js';
@@ -352,7 +352,7 @@ export class DemoSession {
   private engineCallbacks(): VoiceEngineCallbacks {
     let userTurnHasText = false;
     return {
-      onUserTurnStart: ({ kind, transcript }, epoch) => {
+      onUserTurnStart: ({ kind, transcript, overheard }, epoch) => {
         // The single place where a user turn begins: ordered before any tool of that turn, so the
         // save gate always judges the words of the turn it is acting in.
         this.stuck.resetTurn();
@@ -362,11 +362,14 @@ export class DemoSession {
         this.turnLog = this.log.child({ turnId });
         this.metrics.start(turnId, kind, epoch);
         this.trace.write({ kind: 'turn.start', turnId, input: kind, epoch, phase: this.state.phase, mode: this.mode });
-        userTurnHasText = Boolean(transcript);
-        if (transcript) this.recordUserText(transcript);
+        userTurnHasText = Boolean(transcript || overheard);
+        if (overheard) this.trace.write({ kind: 'overheard', turnId, text: overheard });
+        const shown = [overheard, transcript].filter(Boolean).join(' ');
+        if (shown) this.recordUserText(shown);
         this.emitState(kind === 'audio' && !transcript ? 'Processing speech...' : 'Thinking...');
       },
       onUserTranscript: (text) => {
+        // Only the words of this turn: overheard speech never reaches the consent check.
         this.state.lastUserTranscript = text;
         this.metrics.mark('sttMs');
         this.recordUserText(text, userTurnHasText);
@@ -487,12 +490,17 @@ export class DemoSession {
    * re-dated to this turn. Only while the values on screen are still the ones that were read back.
    */
   private refreshSaveQuestionIfSpoken(agentText: string): void {
+    // The read-back is rebuilt from the screen, not taken from the model: the question counts only
+    // if what the agent actually said contains every value currently on the form.
+    const dom = this.state.domSnapshot;
+    if (dom.route !== 'contact_create' || !dom.fields.lastName.trim()) return;
+    const summary = buildReadBackSummary(dom);
+    if (!readBackWasHeard(summary, agentText)) return;
+    const hash = computeFormHash(dom.fields);
     const q = this.state.saveQuestion;
-    if (!q || q.turnSeq === this.state.userTurnSeq) return;
-    if (computeFormHash(this.state.domSnapshot.fields) !== q.hash) return;
-    if (!readBackWasHeard(q.summary, agentText)) return;
-    this.state.saveQuestion = { ...q, turnSeq: this.state.userTurnSeq };
-    this.trace.write({ kind: 'guard', event: 'save_question_reasked', turnSeq: this.state.userTurnSeq });
+    if (q && q.turnSeq === this.state.userTurnSeq && q.hash === hash) return;
+    this.state.saveQuestion = { turnSeq: this.state.userTurnSeq, hash, summary };
+    this.trace.write({ kind: 'guard', event: q ? 'save_question_reasked' : 'save_question_spoken', turnSeq: this.state.userTurnSeq });
   }
 
   // ------------------------------------------------------------------------------------------

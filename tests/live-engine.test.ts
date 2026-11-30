@@ -81,10 +81,10 @@ function harness(opts: { toolDelayMs?: number; consentSettleMs?: number; followU
   const audioChunks: number[] = [];
   let interruptions: string[] = [];
   const callbacks: VoiceEngineCallbacks = {
-    onUserTurnStart: ({ kind, transcript }) => {
+    onUserTurnStart: ({ kind, transcript, overheard }) => {
       state.userTurnSeq += 1;
       state.lastUserTranscript = transcript ?? '';
-      log.push(`turn${state.userTurnSeq}:${kind}:${transcript ?? '∅'}`);
+      log.push(`turn${state.userTurnSeq}:${kind}:${transcript ?? '∅'}${overheard ? ` |overheard:${overheard}` : ''}`);
     },
     onUserTranscript: (text) => {
       state.lastUserTranscript = text;
@@ -398,7 +398,7 @@ describe('LiveVoiceEngine: realtime race conditions (cross-review findings)', ()
     expect(h.engine.isTurnActive()).toBe(false);
   });
 
-  it("the engine's own correction prompt does not swallow the user's pending speech", async () => {
+  it("the engine's own correction prompt does not swallow the user's pending speech (kept as overheard context)", async () => {
     const h = harness();
     await h.engine.start();
     h.server.live.emit(heard('Save it'));
@@ -413,7 +413,41 @@ describe('LiveVoiceEngine: realtime race conditions (cross-review findings)', ()
     h.server.live.emit(turnComplete());
     h.server.live.emit(toolCall({ name: 'read_screen_state' }));
     await waitUntil(() => h.executed.length === 1);
-    expect(h.executed[0].transcript).toBe('Wait, what about the email?');
+    expect(h.log.some((l) => l.endsWith('|overheard:Wait, what about the email?'))).toBe(true);
+    // Said over the agent's (wrong) answer, so it is context, not consent material.
+    expect(h.executed[0].transcript).toBe('');
+  });
+
+  it('an "okay" said over the read-back (agent not interrupted) never counts as the consent of the next turn', async () => {
+    const h = harness({ consentSettleMs: 60 });
+    await h.engine.start();
+    h.server.live.emit(heard('Read it back please'));
+    h.server.live.emit(audio());
+    h.server.live.emit(says('First name Jon, last name Thornberry. Shall I save this contact?'));
+    await h.userTalksOver();
+    h.server.live.emit(heard('okay')); // overlapping the read-back; Gemini keeps talking
+    h.server.live.emit(turnComplete());
+    // The model now acts on what it heard; the user has said nothing new and clear.
+    h.engine.pushAudio(loudFrame());
+    h.server.live.emit(toolCall({ name: 'confirm_contact_details' }));
+    await waitUntil(() => h.executed.length === 1, 2000);
+    expect(h.executed[0]).toMatchObject({ name: 'confirm_contact_details', transcript: '', turn: 2 });
+  });
+
+  it('a clear "yes" after the read-back finished is judged on its own words, with the overlap as context', async () => {
+    const h = harness({ consentSettleMs: 60 });
+    await h.engine.start();
+    h.server.live.emit(heard('Read it back please'));
+    h.server.live.emit(audio());
+    h.server.live.emit(says('Jon Thornberry. Shall I save this contact?'));
+    await h.userTalksOver();
+    h.server.live.emit(heard('okay so'));
+    h.server.live.emit(turnComplete());
+    h.server.live.emit(heard('Yes, save it.'));
+    h.server.live.emit(toolCall({ name: 'confirm_contact_details' }));
+    await waitUntil(() => h.executed.length === 1);
+    expect(h.executed[0].transcript).toBe('Yes, save it.');
+    expect(h.log).toContain('turn2:audio:Yes, save it. |overheard:okay so');
   });
 
   it('tool results from a dead socket are never sent into the reconnected session', async () => {
