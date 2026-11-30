@@ -132,9 +132,8 @@ class VoiceClient {
   }
 
   /** Queues an utterance on the open mic; resolves when its last frame has been sent. */
-  async say(text: string): Promise<number> {
+  async say(text: string, pcm: Buffer = speak(text)): Promise<number> {
     console.log(`\n  [SAY]    ${text}`);
-    const pcm = speak(text);
     const startedAt = Date.now();
     this.speechEndAt = 0;
     for (let off = 0; off < pcm.length; off += FRAME_BYTES) {
@@ -178,9 +177,12 @@ class VoiceClient {
 
   /** Speaks and waits for the agent's full spoken reply. */
   async sayAndWait(text: string, timeoutMs = 60_000): Promise<void> {
+    // The server closes a turn only when the model has also answered any tool results, so its
+    // turn.metrics is the real "done"; then let the last audio drain like a listener would.
+    const ended = this.waitFor((m) => m.type === 'turn.metrics', `reply to "${text}"`, timeoutMs);
     await this.say(text);
-    // Only audio that starts after the user finished speaking counts as the answer.
-    await this.waitForAgentQuiet(this.agentAudioChunks, 1800, timeoutMs);
+    await ended;
+    await this.waitForAgentQuiet(0, 1000, timeoutMs);
   }
 }
 
@@ -191,6 +193,14 @@ async function run(url: string): Promise<string | null> {
   c.openMic();
   await c.waitFor((m) => m.type === 'turn.metrics' || (m.type === 'transcript' && m.role === 'agent' && m.final), 'greeting', 30_000).catch(() => {});
   await new Promise((r) => setTimeout(r, 1500));
+
+  console.log('\n--- 0. Voice: explore beyond the scripted workflow (accessibility-tree tools) ---');
+  await c.sayAndWait('Can you show me the list of accounts?');
+  assert.ok(/#Account/.test(String(c.snapshot?.url)), `expected the Accounts list, url=${c.snapshot?.url}`);
+  assert.ok(
+    c.log.some((m) => m.type === 'tool.event' && m.tool === 'click_element' && m.status === 'ok'),
+    'expected a generic click_element'
+  );
 
   console.log('\n--- 1. Voice: open the form ---');
   await c.sayAndWait('Hi Cedric. Please open the form to create a new contact.');
@@ -203,17 +213,23 @@ async function run(url: string): Promise<string | null> {
   assert.notEqual(c.phase, 'VERIFIED');
 
   console.log('\n--- 3. Voice barge-in while the agent is talking ---');
-  const longReply = c.waitFor((m) => m.type === 'transcript' && m.role === 'agent' && !m.final, 'agent starts talking');
+  // Synthesize the interruption up front, so it can start the instant the agent is mid-explanation.
+  const bargeText = 'Stop. Change the first name to Jon. J, O, N.';
+  const bargePcm = speak(bargeText);
+  let explained = 0;
+  const midExplanation = c.waitFor(
+    (m) => m.type === 'transcript' && m.role === 'agent' && !m.final && (explained += String(m.text).length) > 80,
+    'agent well into its explanation'
+  );
   await c.say('Please explain every field on this form, one by one, in detail.');
-  await longReply;
-  await new Promise((r) => setTimeout(r, 1500));
+  await midExplanation;
   const interrupted = c.waitFor((m) => m.type === 'voice.interrupted', 'voice.interrupted', 20_000);
   const corrected = c.waitFor(
     (m) => m.type === 'tool.event' && m.tool === 'fill_contact_field' && m.status === 'ok' && /^jon$/i.test(String(m.note)),
     'first name corrected to Jon',
     60_000
   );
-  void c.say('Stop. Change the first name to Jon, without an H.');
+  void c.say(bargeText, bargePcm);
   const intMsg = await interrupted;
   const bargeMs = intMsg.at - c.lastSpeechStartedAt;
   console.log(`  [LATENCY] barge-in detected ${bargeMs} ms after the user started speaking`);

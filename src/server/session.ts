@@ -19,7 +19,7 @@ import {
 } from '../core/events.js';
 import { invalidateConfirmation, StuckDetector } from '../core/guard.js';
 import { buildInterruptContextNote } from '../core/prompt.js';
-import { createInitialSessionState, type SessionState, type TraceEntry } from '../core/state.js';
+import { computeFormHash, createInitialSessionState, type SessionState, type TraceEntry } from '../core/state.js';
 import { ToolRouter, type IBrowserDriver, type ToolEvent } from '../core/tools.js';
 import type { ToolCallExecutor, VoiceEngine, VoiceEngineCallbacks } from '../voice/engine.js';
 import { HybridVoiceEngine } from '../voice/hybrid.js';
@@ -77,6 +77,22 @@ const SCREENCAST_BACKPRESSURE_BYTES = 512_000;
 const INPUT_BLOCKED_NOTICE_MS = 1500;
 const DEFAULT_GREETING =
   "Hi, I'm Cedric, your EspoCRM guide. Ask me to walk you through creating a contact, or just tell me the contact's details.";
+
+/**
+ * Did the user hear every value of the read-back AND the save question before cutting in?
+ * Compared on alphanumeric tokens, because the agent's speech transcript spells values out
+ * ("john at example dot com"); a value that cannot be matched counts as not heard.
+ */
+export function readBackWasHeard(summary: string, heard: string): boolean {
+  if (!/\bsave\b[^.!?]*\?/i.test(heard)) return false;
+  const tokens = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const heardTokens = new Set(tokens(heard));
+  const values = summary
+    .split(';')
+    .map((part) => part.slice(part.indexOf(':') + 1))
+    .filter((v) => v.trim());
+  return values.length > 0 && values.every((v) => tokens(v).every((t) => heardTokens.has(t)));
+}
 
 export function defaultEngineFactory(args: EngineFactoryArgs): VoiceEngine {
   return args.mode === 'live' ? new LiveVoiceEngine(args) : new HybridVoiceEngine(args);
@@ -367,6 +383,7 @@ export class DemoSession {
         this.pushTrace({ kind: 'agent', name: 'cedric', detail: text, ok: true });
         this.trace.write({ kind: 'agent', turnId: this.metrics.active?.turnId, text });
         this.sendJson({ type: 'transcript', role: 'agent', text, final: true, epoch });
+        this.refreshSaveQuestionIfSpoken(text);
       },
       onAgentPartial: (delta, epoch) => {
         if (epoch !== this.state.epoch) return;
@@ -412,6 +429,8 @@ export class DemoSession {
         }
       },
       onServerInterrupted: (heard) => {
+        // Synchronous: the epoch bump and gate invalidation must land before the next Live message
+        // (the barge-in turn's own tool calls) is processed.
         void this.handleInterruptionSerialized(heard, 'live_vad');
       },
       onToolCallsCancelled: (ids) => {
@@ -461,18 +480,43 @@ export class DemoSession {
     };
   }
 
+  /**
+   * The gate binds consent to "the user heard the read-back and the question in the turn right
+   * before". If the agent speaks the full read-back (every value) plus the question again in a later
+   * turn — common after a barge-in — that IS the question the user is now answering, so it is
+   * re-dated to this turn. Only while the values on screen are still the ones that were read back.
+   */
+  private refreshSaveQuestionIfSpoken(agentText: string): void {
+    const q = this.state.saveQuestion;
+    if (!q || q.turnSeq === this.state.userTurnSeq) return;
+    if (computeFormHash(this.state.domSnapshot.fields) !== q.hash) return;
+    if (!readBackWasHeard(q.summary, agentText)) return;
+    this.state.saveQuestion = { ...q, turnSeq: this.state.userTurnSeq };
+    this.trace.write({ kind: 'guard', event: 'save_question_reasked', turnSeq: this.state.userTurnSeq });
+  }
+
   // ------------------------------------------------------------------------------------------
   // Interruptions
   // ------------------------------------------------------------------------------------------
 
+  /**
+   * The state-changing half of an interruption runs synchronously at the moment it is reported
+   * (epoch bump, cancelled actions, gate invalidation), so nothing that arrives afterwards — such
+   * as the barge-in turn's own tool calls — can be cancelled or overwritten by it. Only the
+   * re-reading of the screen and the context note are serialized and async.
+   */
   private handleInterruptionSerialized(spokenSoFar?: string, source = 'client'): Promise<void> {
+    const ctx = this.beginInterruption(spokenSoFar, source);
     this.interruptChain = this.interruptChain
-      .then(() => this.handleInterruption(spokenSoFar, source))
+      .then(() => this.finishInterruption(ctx))
       .catch((err) => this.log.error('Interrupt handling failed', { error: (err as Error).message }));
     return this.interruptChain;
   }
 
-  private async handleInterruption(spokenSoFar: string | undefined, source: string): Promise<void> {
+  private beginInterruption(
+    spokenSoFar: string | undefined,
+    source: string
+  ): { heard: string; droppedActions: string[]; agentWasWorking: boolean } {
     // Was the agent still working on its turn? If it had finished and only audio playback was
     // cut, the save question it asked remains valid (the values are still hash-bound).
     const agentWasWorking = source === 'live_vad' || Boolean(this.engine?.isTurnActive());
@@ -480,7 +524,7 @@ export class DemoSession {
     const droppedQueued = this.queue.interrupt();
     const newEpoch = this.queue.getEpoch();
     this.state.epoch = newEpoch;
-    const droppedPlanned = this.engine?.cancelOutput(newEpoch) ?? [];
+    const droppedPlanned = this.engine?.cancelOutput(newEpoch, { serverDetected: source === 'live_vad' }) ?? [];
     const droppedActions = [...droppedQueued, ...droppedPlanned];
     this.state.droppedActions = droppedActions;
     this.metrics.markInterrupted();
@@ -491,9 +535,7 @@ export class DemoSession {
     // Keep the save question if the agent had finished working, or if what the user heard before
     // cutting in already contained the read-back and the question itself (common in live voice:
     // the user answers "yes" over the last syllables). The values stay hash-bound either way.
-    const lastName = this.state.domSnapshot.fields.lastName.trim().toLowerCase();
-    const questionHeard =
-      Boolean(savedQuestion) && /\bsave\b[^.!?]*\?/i.test(heard) && (!lastName || heard.toLowerCase().includes(lastName));
+    const questionHeard = Boolean(savedQuestion) && readBackWasHeard(savedQuestion!.summary, heard);
     if (savedQuestion && (!agentWasWorking || questionHeard)) this.state.saveQuestion = savedQuestion;
 
     this.sendJson({ type: 'voice.interrupted', epoch: newEpoch, droppedActions, spokenSoFar: heard });
@@ -503,8 +545,20 @@ export class DemoSession {
       detail: droppedActions.length ? `Cancelled: ${droppedActions.join(', ')}` : 'Interrupted',
       ok: true,
     });
-    this.trace.write({ kind: 'interrupt', source, epoch: newEpoch, droppedActions, heard, agentWasWorking });
+    this.trace.write({
+      kind: 'interrupt',
+      source,
+      epoch: newEpoch,
+      droppedActions,
+      heard,
+      agentWasWorking,
+      saveQuestionKept: Boolean(this.state.saveQuestion),
+    });
+    return { heard, droppedActions, agentWasWorking };
+  }
 
+  private async finishInterruption(ctx: { heard: string; droppedActions: string[]; agentWasWorking: boolean }): Promise<void> {
+    const { heard, droppedActions, agentWasWorking } = ctx;
     // Let an atomic browser step that was mid-flight finish, then re-read the real screen.
     await this.queue.whenIdle();
     const freshDom = await this.driver.readScreenSnapshot().catch(() => this.state.domSnapshot);

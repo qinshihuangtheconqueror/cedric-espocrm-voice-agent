@@ -66,7 +66,14 @@ let fcId = 0;
 const toolCall = (...calls: Array<{ name: string; args?: Record<string, unknown> }>): LiveServerMessage =>
   ({ toolCall: { functionCalls: calls.map((c) => ({ id: `fc${++fcId}`, name: c.name, args: c.args ?? {} })) } }) as LiveServerMessage;
 
-function harness(opts: { toolDelayMs?: number; consentSettleMs?: number } = {}) {
+/** A mic frame with clear voice energy (what a real barge-in always has). */
+function loudFrame(): Buffer {
+  const b = Buffer.alloc(3200);
+  for (let i = 0; i < 1600; i++) b.writeInt16LE(i % 2 ? 8000 : -8000, i * 2);
+  return b;
+}
+
+function harness(opts: { toolDelayMs?: number; consentSettleMs?: number; followUpTimeoutMs?: number } = {}) {
   const state = createInitialSessionState('live-test');
   const server = new FakeLiveServer();
   const log: string[] = [];
@@ -91,7 +98,11 @@ function harness(opts: { toolDelayMs?: number; consentSettleMs?: number } = {}) 
     onBrowserSpeak: () => {},
     onModelCall: () => {},
     onTurnEnd: () => log.push('end'),
-    onServerInterrupted: (h) => interruptions.push(h),
+    onServerInterrupted: (h) => {
+      interruptions.push(h);
+      // What DemoSession does on a model-detected barge-in.
+      engine.cancelOutput(++epoch, { serverDetected: true });
+    },
     onPolicyViolation: (code) => log.push(`violation:${code}`),
     onFatal: (reason) => log.push(`fatal:${reason}`),
   };
@@ -100,7 +111,8 @@ function harness(opts: { toolDelayMs?: number; consentSettleMs?: number } = {}) 
     if (opts.toolDelayMs) await sleep(opts.toolDelayMs);
     return { ok: true, status: 'ok', phase: state.phase, dom: state.domSnapshot, llm_instruction: 'done' };
   };
-  const engine = new LiveVoiceEngine({
+  let epoch = 1;
+  const engine: LiveVoiceEngine = new LiveVoiceEngine({
     getState: () => state,
     executeTool,
     callbacks,
@@ -110,9 +122,15 @@ function harness(opts: { toolDelayMs?: number; consentSettleMs?: number } = {}) 
       consentSettleMs: opts.consentSettleMs ?? 60,
       consentSettleMaxMs: 600,
       maxReconnects: 2,
+      ...(opts.followUpTimeoutMs ? { followUpTimeoutMs: opts.followUpTimeoutMs } : {}),
     },
   });
-  return { state, server, engine, log, executed, audioChunks, interruptions: () => interruptions, resetInterruptions: () => (interruptions = []) };
+  /** The user starts talking over the agent: real mic energy after the agent began answering. */
+  const userTalksOver = async () => {
+    await sleep(280);
+    engine.pushAudio(loudFrame());
+  };
+  return { state, server, engine, log, executed, audioChunks, userTalksOver, interruptions: () => interruptions, resetInterruptions: () => (interruptions = []) };
 }
 
 describe('LiveVoiceEngine', () => {
@@ -163,6 +181,7 @@ describe('LiveVoiceEngine', () => {
     h.server.live.emit(heard('What is the account field?'));
     h.server.live.emit(audio());
     h.server.live.emit(says('The account field links'));
+    await h.userTalksOver();
     h.server.live.emit(heard('Stop, change'));
     h.server.live.emit(interrupted());
     expect(h.state.lastUserTranscript).toBe('What is the account field?');
@@ -180,6 +199,7 @@ describe('LiveVoiceEngine', () => {
     h.server.live.emit(heard('Explain every field'));
     h.server.live.emit(audio());
     h.server.live.emit(says('The salutation field is'));
+    await h.userTalksOver();
     h.server.live.emit(heard('Stop. Change the first name'));
     h.server.live.emit(interrupted());
     h.server.live.emit(turnComplete()); // Gemini closes the interrupted generation
@@ -328,5 +348,86 @@ describe('LiveVoiceEngine', () => {
     h.server.live.emit(turnComplete());
     expect(h.state.userTurnSeq).toBe(0);
     expect(h.log).toContain('agent:Hi!');
+  });
+});
+
+describe('LiveVoiceEngine: realtime race conditions (cross-review findings)', () => {
+  it('late transcript of the SAME utterance after an early agent ack still reaches the consent check', async () => {
+    const h = harness({ consentSettleMs: 120 });
+    await h.engine.start();
+    h.server.live.emit(heard('Yes,'));
+    h.server.live.emit(audio()); // "Got it." -- the acknowledgement the prompt asks for
+    h.server.live.emit(says('Got it.'));
+    h.server.live.emit(heard(" wait, don't save"));
+    h.server.live.emit(toolCall({ name: 'confirm_contact_details' }));
+    await waitUntil(() => h.executed.length === 1);
+    expect(h.executed[0].transcript).toBe("Yes, wait, don't save");
+  });
+
+  it('a consent tool that arrives before ANY transcript waits for it', async () => {
+    const h = harness({ consentSettleMs: 100 });
+    await h.engine.start();
+    h.engine.pushAudio(loudFrame());
+    h.server.live.emit(toolCall({ name: 'confirm_contact_details' }));
+    await sleep(60);
+    h.server.live.emit(heard('Yes, save it.'));
+    await waitUntil(() => h.executed.length === 1);
+    expect(h.executed[0].transcript).toBe('Yes, save it.');
+  });
+
+  it("a server-detected barge-in during a running tool does not drop the model's answer to it", async () => {
+    const h = harness({ toolDelayMs: 900 }); // the tool is still running when the user cuts in
+    await h.engine.start();
+    h.server.live.emit(heard('Fill in the email'));
+    h.server.live.emit(toolCall({ name: 'fill_contact_field', args: { field: 'email', value: 'a@b.c' } }));
+    await h.userTalksOver();
+    h.server.live.emit(heard('Stop'));
+    h.server.live.emit(interrupted());
+    h.server.live.emit(turnComplete());
+    h.server.live.emit(audio());
+    expect(h.audioChunks.length).toBe(1);
+  });
+
+  it('a turnComplete that arrives while tools run is replayed afterwards (silent follow-up still closes the turn)', async () => {
+    const h = harness({ toolDelayMs: 60, followUpTimeoutMs: 80 });
+    await h.engine.start();
+    h.server.live.emit(heard('Open contacts'));
+    h.server.live.emit(toolCall({ name: 'open_contacts_list' }));
+    h.server.live.emit(turnComplete()); // while the tool is still running
+    await waitUntil(() => h.log.includes('end'), 1500);
+    expect(h.engine.isTurnActive()).toBe(false);
+  });
+
+  it("the engine's own correction prompt does not swallow the user's pending speech", async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.live.emit(heard('Save it'));
+    h.server.live.emit(audio());
+    h.server.live.emit(says("I've saved the contact for you."));
+    await h.userTalksOver();
+    h.server.live.emit(heard('Wait, what about the email?'));
+    h.server.live.emit(turnComplete()); // triggers the correction prompt
+    expect(h.log).toContain('violation:PREMATURE_SAVE_CLAIM');
+    h.server.live.emit(audio());
+    h.server.live.emit(says('Sorry, it is not saved yet.'));
+    h.server.live.emit(turnComplete());
+    h.server.live.emit(toolCall({ name: 'read_screen_state' }));
+    await waitUntil(() => h.executed.length === 1);
+    expect(h.executed[0].transcript).toBe('Wait, what about the email?');
+  });
+
+  it('tool results from a dead socket are never sent into the reconnected session', async () => {
+    const h = harness({ toolDelayMs: 150 });
+    await h.engine.start();
+    const first = h.server.live;
+    first.emit(heard('Open contacts'));
+    first.emit(toolCall({ name: 'open_contacts_list' }));
+    await sleep(20);
+    first.serverClose(1011, 'going away');
+    await waitUntil(() => h.server.connects.length === 2, 3000);
+    await sleep(250);
+    expect(h.server.live).not.toBe(first);
+    expect(h.server.live.toolResponses).toHaveLength(0);
+    expect(first.toolResponses).toHaveLength(0);
   });
 });

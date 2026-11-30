@@ -60,7 +60,9 @@ export function buildInterruptContextNote(params: {
     `- Saved yet?: ${state.phase === 'VERIFIED' && dom.savedRecord ? `YES (#${dom.savedRecord.id})` : 'NO (still unsaved)'}`,
     `- Filled fields on screen: ${filledPairs || '(none)'}`,
     `- Missing required fields: ${dom.requiredMissing.join(', ') || 'none'}`,
-    'Any pending save question or confirmation has been cancelled. Respond directly to what the user says next.',
+    state.saveQuestion
+      ? 'The save question you asked is STILL PENDING: the user heard the full read-back before cutting in. If they now say yes, call confirm_contact_details.'
+      : 'Any pending save question or confirmation has been cancelled. Respond directly to what the user says next.',
   ].join('\n');
 }
 

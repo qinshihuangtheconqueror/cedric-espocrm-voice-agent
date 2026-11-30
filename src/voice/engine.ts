@@ -72,8 +72,11 @@ export interface VoiceEngine {
   /** The microphone stream paused (mic off / push-to-talk released). Realtime engines only. */
   endAudio?(): void;
   injectContext(note: string): void;
-  /** Aborts the running turn and its speech. Returns labels of planned tool calls that will not run. */
-  cancelOutput(newEpoch: number): string[];
+  /**
+   * Aborts the running turn and its speech. Returns labels of planned tool calls that will not run.
+   * `serverDetected`: the model's own VAD already stopped generation (realtime barge-in).
+   */
+  cancelOutput(newEpoch: number, opts?: { serverDetected?: boolean }): string[];
   setTtsProvider(tts: TtsProvider): void;
   speakStandalone(text: string, epoch: number): void;
   seedTranscript(items: Array<{ role: 'user' | 'agent'; text: string }>): void;

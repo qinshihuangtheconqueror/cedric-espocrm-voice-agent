@@ -1,7 +1,7 @@
 import type { Content } from '@google/genai';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MetricsRegistry } from '../src/common/metrics.js';
-import { DemoSession, type ManualInputSink } from '../src/server/session.js';
+import { DemoSession, readBackWasHeard, type ManualInputSink } from '../src/server/session.js';
 import { HybridVoiceEngine } from '../src/voice/hybrid.js';
 import { FakeEspo, FakeSocket, modelReply, ScriptedModel, sleep, waitUntil } from './helpers/fakes.js';
 
@@ -328,10 +328,86 @@ describe('save question across a realtime barge-in', () => {
     expect(t.state.saveQuestion?.turnSeq).toBe(2);
   });
 
+  it('bumps the epoch synchronously, before any later realtime message is processed', async () => {
+    const t = await liveSessionWithQuestion();
+    const before = t.state.epoch;
+    t.cbs().onServerInterrupted?.('Hello');
+    expect(t.state.epoch).toBe(before + 1);
+  });
+
   it('drops the question when the user cut in before hearing it', async () => {
     const t = await liveSessionWithQuestion();
     t.cbs().onServerInterrupted?.('First name: Jon; Last name');
     await sleep(20);
     expect(t.state.saveQuestion).toBeNull();
+  });
+});
+
+describe('read-back heard check', () => {
+  const summary = 'First name: John; Last name: Smith; Email: wrong@example.com';
+  it('requires every value and the question', () => {
+    expect(readBackWasHeard(summary, 'I have John Smith, email wrong at example dot com. Shall I save this contact?')).toBe(true);
+    expect(readBackWasHeard(summary, 'Ready to save John Smith?')).toBe(false);
+    expect(readBackWasHeard(summary, 'John Smith, wrong at example dot com.')).toBe(false);
+  });
+});
+
+describe('a spoken re-ask re-dates the save question', () => {
+  async function setupQuestion() {
+    const { computeFormHash } = await import('../src/core/state.js');
+    const socket = new FakeSocket();
+    const espo = new FakeEspo();
+    let cbs!: import('../src/voice/engine.js').VoiceEngineCallbacks;
+    const session = new DemoSession(socket, {
+      driver: espo,
+      greeting: null,
+      initialTts: 'none',
+      initialMode: 'live',
+      createEngine: (args) => {
+        cbs = args.callbacks;
+        return {
+          kind: 'live',
+          start: async () => {},
+          isTurnActive: () => false,
+          submitText: async () => {},
+          submitAudio: async () => {},
+          injectContext: () => {},
+          cancelOutput: () => [],
+          setTtsProvider: () => {},
+          speakStandalone: () => {},
+          seedTranscript: () => {},
+          stop: async () => {},
+        };
+      },
+    });
+    sessions.push(session);
+    await session.init();
+    const state = session.getStateForTest();
+    espo.route = 'contact_create';
+    espo.fields.firstName = 'Jon';
+    espo.fields.lastName = 'Thornberry';
+    state.domSnapshot = espo.snapshot();
+    state.userTurnSeq = 6;
+    state.saveQuestion = { turnSeq: 5, hash: computeFormHash(espo.fields), summary: 'First name: Jon; Last name: Thornberry' };
+    return { state, espo, cbs: () => cbs };
+  }
+
+  it('when the agent speaks every value and the question again', async () => {
+    const t = await setupQuestion();
+    t.cbs().onAgentText('The details are First name: Jon, Last name: Thornberry. Shall I save this contact?', t.state.epoch);
+    expect(t.state.saveQuestion?.turnSeq).toBe(6);
+  });
+
+  it('not when a value is missing from what was said', async () => {
+    const t = await setupQuestion();
+    t.cbs().onAgentText('Shall I save Jon?', t.state.epoch);
+    expect(t.state.saveQuestion?.turnSeq).toBe(5);
+  });
+
+  it('not when the form changed since the read-back', async () => {
+    const t = await setupQuestion();
+    t.state.domSnapshot = { ...t.state.domSnapshot, fields: { ...t.state.domSnapshot.fields, lastName: 'Smith' } };
+    t.cbs().onAgentText('First name: Jon, Last name: Thornberry. Shall I save this contact?', t.state.epoch);
+    expect(t.state.saveQuestion?.turnSeq).toBe(5);
   });
 });

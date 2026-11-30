@@ -241,7 +241,7 @@ export class HybridVoiceEngine implements VoiceEngine {
     if (this.pendingContextNotes.length > 4) this.pendingContextNotes.shift();
   }
 
-  cancelOutput(newEpoch: number): string[] {
+  cancelOutput(newEpoch: number, _opts?: { serverDetected?: boolean }): string[] {
     this.currentEpoch = newEpoch;
     const planned = this.plannedCalls;
     this.plannedCalls = [];

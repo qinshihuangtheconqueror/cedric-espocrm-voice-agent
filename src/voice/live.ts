@@ -103,6 +103,8 @@ interface Exchange {
   toolResponses: number;
   /** Tool responses were sent and the model has not spoken since: it owes a follow-up. */
   awaitingFollowUp: boolean;
+  /** When the agent's first audio/text of this exchange arrived (0 = not yet). */
+  outputStartedAt: number;
 }
 
 const freshExchange = (): Exchange => ({
@@ -113,7 +115,14 @@ const freshExchange = (): Exchange => ({
   hadOutput: false,
   toolResponses: 0,
   awaitingFollowUp: false,
+  outputStartedAt: 0,
 });
+
+/**
+ * Mic energy this long after the agent started answering means the user started a NEW utterance
+ * (a barge-in). Transcript chunks without such energy are the late tail of the turn being answered.
+ */
+const BARGE_IN_GRACE_MS = 250;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -156,7 +165,8 @@ export class LiveVoiceEngine implements VoiceEngine {
   private toolChain: Promise<void> = Promise.resolve();
   private plannedCalls: string[] = [];
   private readonly cancelledIds = new Set<string>();
-  private serverInterrupting = false;
+  /** A turnComplete arrived while tools were running; it is replayed once they finish. */
+  private turnCompleteDeferred = false;
   /** Gemini sends a turnComplete for the generation it just interrupted; it closes nothing new. */
   private swallowNextTurnComplete = false;
   /** Did the user speak or type since the last exchange ended? Only then can a new turn start. */
@@ -290,7 +300,14 @@ export class LiveVoiceEngine implements VoiceEngine {
     this.log.warn('Live session closed; reconnecting', { code, reason, resumable: Boolean(this.resumeHandle) });
     this.releaseTurnWaiters();
     this.generationOpen = false;
-    this.toolsRunning = 0;
+    // Nothing from the dead socket carries over: open exchange, buffered speech, pending replies.
+    // In-flight tool batches see the session change and do not answer into the new one.
+    this.clearFollowUpWait();
+    this.ex = freshExchange();
+    this.carryUserText = '';
+    this.swallowNextTurnComplete = false;
+    this.turnCompleteDeferred = false;
+    this.dropOutput = false;
 
     while (this.reconnects < this.cfg.maxReconnects && !this.closed) {
       this.reconnects += 1;
@@ -345,6 +362,9 @@ export class LiveVoiceEngine implements VoiceEngine {
   submitText(text: string, epoch: number): Promise<void> {
     this.currentEpoch = epoch;
     if (!this.generationOpen) this.dropOutput = false;
+    this.clearFollowUpWait();
+    this.swallowNextTurnComplete = false;
+    this.carryUserText = '';
     this.ex = freshExchange();
     this.ex.origin = 'text';
     this.ex.userText = text;
@@ -373,6 +393,10 @@ export class LiveVoiceEngine implements VoiceEngine {
 
   private sendInternalPrompt(text: string, epoch: number): void {
     this.currentEpoch = epoch;
+    // User speech not yet answered must survive the engine's own prompt (it starts the next turn).
+    if (!this.ex.committed && this.ex.origin === 'audio' && this.ex.userText) {
+      this.carryUserText = this.ex.userText + this.carryUserText;
+    }
     this.ex = freshExchange();
     this.ex.origin = 'internal';
     if (this.ready && this.session) this.session.sendRealtimeInput({ text });
@@ -391,13 +415,17 @@ export class LiveVoiceEngine implements VoiceEngine {
     this.injectContext(`[CONVERSATION SO FAR]\n${summary}`);
   }
 
-  cancelOutput(newEpoch: number): string[] {
+  cancelOutput(newEpoch: number, opts: { serverDetected?: boolean } = {}): string[] {
     this.currentEpoch = newEpoch;
     const planned = this.plannedCalls;
     this.plannedCalls = [];
     // A manual stop cannot halt server-side generation: drop the rest of it until the model
-    // finishes or is interrupted. A server-detected barge-in has already stopped generation.
-    if (!this.serverInterrupting && (this.generationOpen || this.toolsRunning > 0)) this.dropOutput = true;
+    // finishes or is interrupted. A server-detected barge-in has already stopped generation, and
+    // the model's answer to the barge-in must not be dropped.
+    if (!opts.serverDetected && (this.generationOpen || this.toolsRunning > 0)) {
+      this.dropOutput = true;
+      this.clearFollowUpWait();
+    }
     this.releaseTurnWaiters();
     return planned;
   }
@@ -433,6 +461,10 @@ export class LiveVoiceEngine implements VoiceEngine {
         .catch((err) => this.log.error('Live tool batch failed', { error: (err as Error).message }))
         .finally(() => {
           this.toolsRunning = Math.max(0, this.toolsRunning - 1);
+          if (this.toolsRunning === 0 && this.turnCompleteDeferred) {
+            this.turnCompleteDeferred = false;
+            this.onTurnComplete();
+          }
         });
     }
     if (sc?.turnComplete) this.onTurnComplete();
@@ -442,9 +474,17 @@ export class LiveVoiceEngine implements VoiceEngine {
     this.lastUserSpeechAt = Date.now();
     this.userInputSinceTurnEnd = true;
     if (this.ex.hadOutput) {
-      // The agent is already answering: this is new speech (a barge-in), not a late chunk.
-      this.carryUserText += text;
-      this.cb.onUserPartial?.(this.carryUserText.trim());
+      // Transcription lags the audio. Only fresh mic energy after the agent started answering
+      // makes this a new utterance (barge-in); otherwise it is the tail of the turn being answered
+      // and must reach the transcript the save gate judges ("Yes," ... "wait, don't save").
+      const bargeIn = this.lastUserVoiceAt > this.ex.outputStartedAt + BARGE_IN_GRACE_MS;
+      if (bargeIn || this.ex.origin !== 'audio') {
+        this.carryUserText += text;
+        this.cb.onUserPartial?.(this.carryUserText.trim());
+        return;
+      }
+      this.ex.userText += text;
+      if (this.ex.committed) this.cb.onUserTranscript(this.ex.userText.trim(), this.currentEpoch);
       return;
     }
     if (!this.ex.origin) this.ex.origin = 'audio';
@@ -480,7 +520,7 @@ export class LiveVoiceEngine implements VoiceEngine {
   private onModelAudio(pcm: Buffer): void {
     if (this.dropOutput) return;
     this.beginOutput();
-    this.ex.hadOutput = true;
+    this.markOutputStarted();
     this.clearFollowUpWait();
     this.cb.onAudioChunk?.(pcm, this.currentEpoch, LIVE_AUDIO_OUT_RATE);
   }
@@ -488,12 +528,17 @@ export class LiveVoiceEngine implements VoiceEngine {
   private onAgentSpeech(text: string): void {
     if (this.dropOutput) return;
     this.beginOutput();
-    this.ex.hadOutput = true;
+    this.markOutputStarted();
     this.clearFollowUpWait();
     // Transcript segments of a narration and its post-tool follow-up arrive without a separator.
     const needsSpace = /[.!?,]$/.test(this.ex.agentText) && !/^\s/.test(text);
     this.ex.agentText += needsSpace ? ` ${text}` : text;
     this.cb.onAgentPartial?.(text, this.currentEpoch);
+  }
+
+  private markOutputStarted(): void {
+    if (!this.ex.hadOutput) this.ex.outputStartedAt = Date.now();
+    this.ex.hadOutput = true;
   }
 
   private onInterrupted(): void {
@@ -506,13 +551,10 @@ export class LiveVoiceEngine implements VoiceEngine {
     this.ex.origin = 'audio';
     this.ex.userText = this.carryUserText;
     this.carryUserText = '';
+    this.clearFollowUpWait();
+    this.turnCompleteDeferred = false;
     if (wasDropping) return; // the user had already stopped this generation manually
-    this.serverInterrupting = true;
-    try {
-      this.cb.onServerInterrupted?.(heard);
-    } finally {
-      this.serverInterrupting = false;
-    }
+    this.cb.onServerInterrupted?.(heard);
   }
 
   private onTurnComplete(): void {
@@ -522,6 +564,11 @@ export class LiveVoiceEngine implements VoiceEngine {
       return;
     }
     this.swallowNextTurnComplete = false;
+    // Tools of this generation are still running: handle the turnComplete once they finish.
+    if (this.toolsRunning > 0) {
+      this.turnCompleteDeferred = true;
+      return;
+    }
     if (this.dropOutput) {
       this.dropOutput = false;
       this.generationOpen = false;
@@ -530,7 +577,6 @@ export class LiveVoiceEngine implements VoiceEngine {
     }
     // The model owes a reply to tool results (some models end the tool-call turn first and speak
     // in a follow-up generation). Keep the exchange open; close it if the reply never comes.
-    if (this.toolsRunning > 0) return;
     if (this.ex.awaitingFollowUp) {
       if (!this.followUpTimer) {
         this.followUpTimer = setTimeout(() => {
@@ -586,15 +632,22 @@ export class LiveVoiceEngine implements VoiceEngine {
   // Tools
   // ------------------------------------------------------------------------------------------
 
+  /**
+   * Waits until the user's words for this turn have arrived and gone quiet. Quiet is measured on
+   * both transcript chunks and mic energy (transcription can lag the audio), and an empty
+   * transcript never counts as settled before the deadline.
+   */
   private async waitForTranscriptToSettle(): Promise<void> {
     const start = Date.now();
     while (Date.now() - start < this.cfg.consentSettleMaxMs) {
-      if (Date.now() - this.lastUserSpeechAt >= this.cfg.consentSettleMs) return;
+      const lastActivity = Math.max(this.lastUserSpeechAt, this.lastUserVoiceAt);
+      if (this.ex.userText.trim() && Date.now() - lastActivity >= this.cfg.consentSettleMs) return;
       await sleep(50);
     }
   }
 
   private async runTools(calls: FunctionCall[]): Promise<void> {
+    const askedBy = this.session;
     const labels = calls.map((fc) => `${fc.name}(${JSON.stringify(fc.args ?? {}).slice(0, 60)})`);
     const responses: FunctionResponse[] = [];
     for (let i = 0; i < calls.length; i++) {
@@ -613,9 +666,14 @@ export class LiveVoiceEngine implements VoiceEngine {
       responses.push({ id: fc.id, name, response: { output } });
     }
     this.plannedCalls = [];
+    if (!this.ready || !this.session || this.session !== askedBy) {
+      // The socket that requested these calls is gone; its call ids mean nothing to a new one.
+      this.log.warn('Dropping tool responses for a closed Live session', { calls: labels });
+      return;
+    }
     this.ex.toolResponses += responses.length;
     this.ex.awaitingFollowUp = true;
-    if (this.ready && this.session) this.session.sendToolResponse({ functionResponses: responses });
+    this.session.sendToolResponse({ functionResponses: responses });
   }
 
   // ------------------------------------------------------------------------------------------
