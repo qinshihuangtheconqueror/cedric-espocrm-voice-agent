@@ -286,3 +286,31 @@ describe('history trimming', () => {
     expect(isRetryableError(apiError(400, 'INVALID_ARGUMENT'))).toBe(false);
   });
 });
+
+describe('speech latency helpers', () => {
+  it('splits at sentence boundaries without breaking emails or abbreviations', async () => {
+    const { splitForSpeech } = await import('../src/voice/speech.js');
+    expect(splitForSpeech('I entered john.doe@example.com for Dr. Smith. Shall I save this contact?')).toEqual([
+      'I entered john.doe@example.com for Dr. Smith.',
+      'Shall I save this contact?',
+    ]);
+    expect(splitForSpeech('Okay. Opening it.')).toEqual(['Okay. Opening it.']);
+    expect(splitForSpeech('A long first sentence that is long enough. B second one is also long enough here. C third. D fourth.')).toHaveLength(3);
+  });
+
+  it('plays a cached intent-only ack when the model acts before speaking', async () => {
+    const h = harness('gemini');
+    await sleep(5); // ack clips are warmed at construction
+    h.model.chat = [modelReply('', [{ name: 'open_contacts_list' }]), modelReply('The contacts list is open.')];
+    await h.engine.submitText('show contacts', 1);
+    expect(h.clips.map((c) => c.text)).toEqual(['Sure, one moment.', 'The contacts list is open.']);
+  });
+
+  it('does not add an ack when the model already narrated', async () => {
+    const h = harness('gemini');
+    await sleep(5);
+    h.model.chat = [modelReply('Opening contacts.', [{ name: 'open_contacts_list' }]), modelReply('Done.')];
+    await h.engine.submitText('show contacts', 1);
+    expect(h.clips.map((c) => c.text)).toEqual(['Opening contacts.', 'Done.']);
+  });
+});

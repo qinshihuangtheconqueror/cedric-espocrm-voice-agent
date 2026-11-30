@@ -293,17 +293,32 @@ export class EspoBrowserDriver implements IBrowserDriver {
     }, hash);
   }
 
+  /**
+   * Signs in with the demo account if the login form is shown. The shared public demo logs
+   * sessions out and periodically resets, so a login attempt is retried once before failing with
+   * an explicit error (seen in traces: a click on Login that never completes during a reset).
+   */
   private async loginOn(page: Page): Promise<void> {
     const loginLoc = page.locator(ESPO_SELECTORS.loginButton);
     const navContactsLoc = page.locator(ESPO_SELECTORS.navContacts);
     // EspoCRM renders the login form client-side after domcontentloaded.
     await loginLoc.or(navContactsLoc).first().waitFor({ state: 'visible', timeout: 25_000 });
-    if (await loginLoc.isVisible().catch(() => false)) {
-      this.log.info('EspoCRM login screen detected; signing in with the demo account');
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (!(await loginLoc.isVisible().catch(() => false))) break;
+      this.log.info('EspoCRM login screen detected; signing in with the demo account', { attempt });
       if (page === this.page) await this.showSpotlight(ESPO_SELECTORS.loginButton, 'Logging into EspoCRM', true);
-      await loginLoc.click();
+      await loginLoc.click().catch(() => {});
+      const ok = await navContactsLoc
+        .waitFor({ state: 'visible', timeout: 12_000 })
+        .then(() => true)
+        .catch(() => false);
+      if (ok) return;
     }
-    await navContactsLoc.waitFor({ state: 'visible', timeout: 25_000 });
+
+    if (!(await navContactsLoc.isVisible().catch(() => false))) {
+      throw new Error('EspoCRM login did not complete (the shared public demo may be resetting). Try again shortly.');
+    }
   }
 
   async readScreenSnapshot(): Promise<ScreenSnapshot> {

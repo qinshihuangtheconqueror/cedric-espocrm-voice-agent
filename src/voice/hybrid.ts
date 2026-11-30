@@ -13,6 +13,7 @@ import { SYSTEM_PROMPT } from '../core/prompt.js';
 import type { SessionState } from '../core/state.js';
 import { GEMINI_FUNCTION_DECLARATIONS, toModelPayload } from '../core/tools.js';
 import type { ModelClient, ToolCallExecutor, VoiceEngine, VoiceEngineCallbacks } from './engine.js';
+import { AckClipCache, ackForTool, splitForSpeech } from './speech.js';
 
 export function wrapPcmAsWav(pcmBytes: Buffer, sampleRate = 24000): Buffer {
   const numChannels = 1;
@@ -124,6 +125,8 @@ export interface EngineModelConfig {
   sttTimeoutMs: number;
   ttsTimeoutMs: number;
   historyItems: number;
+  /** Play a cached intent-only acknowledgement when a turn starts with a silent tool call. */
+  ackEnabled: boolean;
 }
 
 export function defaultEngineConfig(): EngineModelConfig {
@@ -140,6 +143,7 @@ export function defaultEngineConfig(): EngineModelConfig {
     sttTimeoutMs: 8_000,
     ttsTimeoutMs: 7_000,
     historyItems: 24,
+    ackEnabled: true,
   };
 }
 
@@ -182,6 +186,7 @@ export class HybridVoiceEngine implements VoiceEngine {
   private clipSeq = 0;
   private speechChain: Promise<void> = Promise.resolve();
   private tts: TtsProvider;
+  private readonly acks: AckClipCache;
 
   constructor(private readonly deps: HybridEngineDeps) {
     this.cfg = { ...defaultEngineConfig(), ...deps.config };
@@ -191,6 +196,12 @@ export class HybridVoiceEngine implements VoiceEngine {
       deps.model ??
       new GoogleGenAI({ apiKey: envConfig.GEMINI_API_KEY, httpOptions: { apiVersion: 'v1beta' } }).models;
     this.preferredModel = this.cfg.textModel;
+    this.acks = new AckClipCache((text) => this.synthesizeGeminiTts(text, AbortSignal.timeout(20_000)));
+    this.warmAcks();
+  }
+
+  private warmAcks(): void {
+    if (this.tts === 'gemini' && this.cfg.ackEnabled) void this.acks.warm();
   }
 
   private get callbacks(): VoiceEngineCallbacks {
@@ -203,6 +214,7 @@ export class HybridVoiceEngine implements VoiceEngine {
 
   setTtsProvider(tts: TtsProvider): void {
     this.tts = tts;
+    this.warmAcks();
   }
 
   seedTranscript(items: Array<{ role: 'user' | 'agent'; text: string }>): void {
@@ -243,7 +255,7 @@ export class HybridVoiceEngine implements VoiceEngine {
 
   speakStandalone(text: string, epoch: number): void {
     this.callbacks.onAgentText(text, epoch);
-    this.speak(text, epoch, new AbortController().signal);
+    this.speakChunks(text, epoch, new AbortController().signal);
   }
 
   async stop(): Promise<void> {
@@ -411,7 +423,10 @@ export class HybridVoiceEngine implements VoiceEngine {
           narrations += 1;
           const narration = sanitizePrematureSaveClaim(stepText, this.deps.getState().phase);
           this.callbacks.onAgentText(narration, epoch);
-          this.speak(narration, epoch, abort.signal);
+          this.speakChunks(narration, epoch, abort.signal);
+        } else if (step === 0 && !stepText && this.cfg.ackEnabled) {
+          // The model went straight to acting: fill the silence with an instant, intent-only ack.
+          this.speakAck(ackForTool(functionCalls[0]?.name ?? ''), epoch, abort.signal);
         }
 
         const labels = functionCalls.map((fc) => `${fc.name}(${JSON.stringify(fc.args ?? {}).slice(0, 60)})`);
@@ -490,7 +505,29 @@ export class HybridVoiceEngine implements VoiceEngine {
 
   private finishWithReply(text: string, epoch: number, signal: AbortSignal): void {
     this.callbacks.onAgentText(text, epoch);
-    this.speak(text, epoch, signal);
+    this.speakChunks(text, epoch, signal);
+  }
+
+  /** Sentence-chunked speech: chunks synthesize in parallel, the first one is audible sooner. */
+  private speakChunks(text: string, epoch: number, signal: AbortSignal): void {
+    for (const chunk of splitForSpeech(text)) this.speak(chunk, epoch, signal);
+  }
+
+  /** Plays a pre-synthesized acknowledgement without waiting for TTS; skipped if not cached yet. */
+  private speakAck(text: string, epoch: number, signal: AbortSignal): void {
+    if (this.tts === 'none' || !this.isLive(epoch, signal)) return;
+    if (this.tts === 'browser') {
+      this.callbacks.onAgentText(text, epoch);
+      this.speak(text, epoch, signal);
+      return;
+    }
+    const wav = this.acks.get(text);
+    if (!wav) return;
+    const clipId = ++this.clipSeq;
+    this.callbacks.onAgentText(text, epoch);
+    this.speechChain = this.speechChain.then(() => {
+      if (this.isLive(epoch, signal)) this.callbacks.onWavClip(text, wav, epoch, clipId);
+    });
   }
 
   /** Synthesizes immediately (in parallel with later clips) but delivers clips strictly in order. */
