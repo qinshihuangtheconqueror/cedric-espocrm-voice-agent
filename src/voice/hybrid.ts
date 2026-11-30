@@ -3,23 +3,20 @@ import {
   GoogleGenAI,
   Modality,
   type Content,
+  type GenerateContentResponse,
   type Part,
 } from '@google/genai';
 import { envConfig } from '../common/config.js';
-import { createLogger } from '../common/logger.js';
-import type { TtsProvider, VoiceMode } from '../core/events.js';
+import { createLogger, type Logger } from '../common/logger.js';
+import type { TtsProvider } from '../core/events.js';
 import { SYSTEM_PROMPT } from '../core/prompt.js';
 import type { SessionState } from '../core/state.js';
-import { GEMINI_FUNCTION_DECLARATIONS } from '../core/tools.js';
-import type { ToolCallExecutor, VoiceEngine, VoiceEngineCallbacks } from './engine.js';
+import { GEMINI_FUNCTION_DECLARATIONS, toModelPayload } from '../core/tools.js';
+import type { ModelClient, ToolCallExecutor, VoiceEngine, VoiceEngineCallbacks } from './engine.js';
 
-const logger = createLogger('HybridVoiceEngine');
-
-function wrapPcm24kAsWav(pcmBytes: Buffer, sampleRate = 24000): Buffer {
+export function wrapPcmAsWav(pcmBytes: Buffer, sampleRate = 24000): Buffer {
   const numChannels = 1;
   const bitsPerSample = 16;
-  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
-  const blockAlign = (numChannels * bitsPerSample) / 8;
   const header = Buffer.alloc(44);
   header.write('RIFF', 0);
   header.writeUInt32LE(36 + pcmBytes.length, 4);
@@ -29,8 +26,8 @@ function wrapPcm24kAsWav(pcmBytes: Buffer, sampleRate = 24000): Buffer {
   header.writeUInt16LE(1, 20);
   header.writeUInt16LE(numChannels, 22);
   header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(byteRate, 28);
-  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt32LE((sampleRate * numChannels * bitsPerSample) / 8, 28);
+  header.writeUInt16LE((numChannels * bitsPerSample) / 8, 32);
   header.writeUInt16LE(bitsPerSample, 34);
   header.write('data', 36);
   header.writeUInt32LE(pcmBytes.length, 40);
@@ -44,81 +41,168 @@ export function stripSpeechFormatting(text: string): string {
     .trim();
 }
 
+/**
+ * Phrases that assert the contact record now exists. Narration such as "I've added Jon as the
+ * first name" or "I created the form" is NOT a save claim and must pass through untouched.
+ */
+const SAVE_CLAIM_RE =
+  /\b(?:(?:i|we)(?:'ve| have)?\s+(?:just\s+|now\s+|successfully\s+)?(?:saved|created)\s+(?:the\s+|this\s+|your\s+|a\s+new\s+)?(?:contact|record)|(?:contact|record|it)\s+(?:has|have)\s+been\s+(?:successfully\s+)?(?:saved|created)|(?:contact|record)\s+(?:is|was)\s+(?:now\s+)?(?:saved|created)|(?:successfully|all)\s+saved|saved\s+successfully)\b/i;
+const NEGATED_CLAIM_RE = /\b(?:not|n't|never|yet to|before saving|without saving)\b/i;
+
+/** Rewrites a premature "it's saved" claim made before the server verified the save. */
 export function sanitizePrematureSaveClaim(text: string, phase: string): string {
   if (phase === 'VERIFIED') return text;
-  const mentionsSaved = /\b(saved|created|added)\b/i.test(text);
-  const hasNegation = /\b(not|haven'?t|hasn'?t|yet|before saving|without saving|would you like|shall i)\b/i.test(
-    text
-  );
-  if (mentionsSaved && !hasNegation) {
-    logger.warn('Blocked premature save claim in output text', { phase, original: text });
-    return 'I updated the form on screen, but have not clicked Save yet. Could you confirm if you want me to save it?';
-  }
-  return text;
+  const sentences = text.split(/(?<=[.!?])\s+/);
+  let rewrote = false;
+  const kept = sentences.filter((s) => {
+    const claims = SAVE_CLAIM_RE.test(s) && !NEGATED_CLAIM_RE.test(s);
+    if (claims) rewrote = true;
+    return !claims;
+  });
+  if (!rewrote) return text;
+  logger.warn('Removed premature save claim from agent reply', { phase });
+  const rest = kept.join(' ').trim();
+  return `${rest ? rest + ' ' : ''}The contact is not saved yet.`.trim();
 }
 
+const SAVE_QUESTION_RE = /\bsave\b[^.!?]*\?/i;
+
+/** Visible text of a model response (excluding thoughts), read from parts to avoid SDK warnings. */
+export function responseText(res: GenerateContentResponse): string {
+  const parts = res.candidates?.[0]?.content?.parts;
+  if (!parts) return res.text ?? '';
+  return parts
+    .filter((p) => typeof p.text === 'string' && !p.thought)
+    .map((p) => p.text)
+    .join('');
+}
+
+/**
+ * Trims history to at most `maxItems`, starting on a plain user turn so that no functionResponse
+ * is ever separated from its functionCall. If the window contains no such boundary, the window is
+ * widened backwards instead of dropping all context.
+ */
 export function trimHistorySafely(history: Content[], maxItems = 24): Content[] {
   if (history.length <= maxItems) return history;
-  let startIdx = history.length - maxItems;
-  while (startIdx < history.length) {
-    const item = history[startIdx];
-    const hasFuncResp = Boolean(item.parts?.some((p) => 'functionResponse' in p && p.functionResponse));
-    if (item.role === 'user' && !hasFuncResp) {
-      return history.slice(startIdx);
-    }
-    startIdx += 1;
+  const isBoundary = (item: Content) =>
+    item.role === 'user' && !item.parts?.some((p) => 'functionResponse' in p && p.functionResponse);
+
+  const start = history.length - maxItems;
+  for (let i = start; i < history.length; i++) {
+    if (isBoundary(history[i])) return history.slice(i);
   }
-  return [];
+  for (let i = start - 1; i >= 0; i--) {
+    if (isBoundary(history[i])) return history.slice(i);
+  }
+  return history;
 }
 
-function isRetryableError(err: unknown): boolean {
+const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+export function isRetryableError(err: unknown): boolean {
+  const status = (err as { status?: unknown })?.status;
+  if (typeof status === 'number' && RETRYABLE_STATUS.has(status)) return true;
   const msg = err instanceof Error ? err.message : String(err);
-  return /\b(429|500|502|503|504|UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|timeout|aborted)\b/i.test(
+  return /\b(408|429|500|502|503|504|UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|timeout|timed out|aborted|fetch failed|ECONNRESET)\b/i.test(
     msg
   );
 }
 
+const logger = createLogger('HybridVoiceEngine');
+
+export interface EngineModelConfig {
+  textModel: string;
+  fallbackModels: string[];
+  sttModel: string;
+  ttsModels: string[];
+  voiceName: string;
+  maxToolSteps: number;
+  maxNarrations: number;
+  llmTimeoutMs: number;
+  /** If the current model has not answered after this long, race the next model in parallel. */
+  hedgeAfterMs: number;
+  sttTimeoutMs: number;
+  ttsTimeoutMs: number;
+  historyItems: number;
+}
+
+export function defaultEngineConfig(): EngineModelConfig {
+  return {
+    textModel: envConfig.TEXT_MODEL,
+    fallbackModels: envConfig.FALLBACK_MODELS,
+    sttModel: envConfig.STT_MODEL,
+    ttsModels: [envConfig.TTS_MODEL, envConfig.TTS_FALLBACK_MODEL].filter(Boolean),
+    voiceName: envConfig.VOICE_NAME,
+    maxToolSteps: 10,
+    maxNarrations: 2,
+    llmTimeoutMs: 14_000,
+    hedgeAfterMs: 3_500,
+    sttTimeoutMs: 8_000,
+    ttsTimeoutMs: 7_000,
+    historyItems: 24,
+  };
+}
+
+export interface HybridEngineDeps {
+  getState: () => SessionState;
+  executeTool: ToolCallExecutor;
+  callbacks: VoiceEngineCallbacks;
+  tts: TtsProvider;
+  model?: ModelClient;
+  config?: Partial<EngineModelConfig>;
+  logger?: Logger;
+}
+
+type TurnInput = { kind: 'text'; text: string } | { kind: 'audio'; wav: Buffer; mimeType: string };
+
+/**
+ * Turn-based voice agent: user text (from browser SpeechRecognition) or a VAD-segmented audio
+ * utterance -> Gemini function-calling loop over the browser tools -> spoken reply (Gemini TTS
+ * clips, or browser speechSynthesis).
+ *
+ * Guarantees:
+ * - Turns are processed strictly one at a time; a turn submitted under an old epoch never runs.
+ * - Every functionCall in history gets a matching functionResponse, including cancelled ones.
+ * - Speech clips are synthesized in parallel but delivered in the order they were produced.
+ * - Nothing from a cancelled epoch reaches the user.
+ */
 export class HybridVoiceEngine implements VoiceEngine {
-  readonly mode: VoiceMode;
-  private readonly ai: GoogleGenAI;
+  private readonly model: ModelClient;
+  private readonly cfg: EngineModelConfig;
+  private readonly log: Logger;
   private history: Content[] = [];
   private pendingContextNotes: string[] = [];
   private activeAbort: AbortController | null = null;
   private currentEpoch = 1;
-  private activeTurns = 0;
-  private ttsProvider: TtsProvider;
+  /** Epochs of turns that are queued or running; cancelled ones keep draining but are not "live". */
+  private outstandingEpochs: number[] = [];
   private turnQueue: Promise<void> = Promise.resolve();
-  private preferredModel: string = envConfig.TEXT_MODEL;
+  private preferredModel: string;
+  private plannedCalls: string[] = [];
+  private clipSeq = 0;
+  private speechChain: Promise<void> = Promise.resolve();
+  private tts: TtsProvider;
 
-  constructor(
-    mode: 'hybrid' | 'text',
-    ttsProvider: TtsProvider,
-    private readonly getState: () => SessionState,
-    private readonly executeTool: ToolCallExecutor,
-    private readonly callbacks: VoiceEngineCallbacks
-  ) {
-    this.mode = mode;
-    this.ttsProvider = ttsProvider;
-    this.ai = new GoogleGenAI({
-      apiKey: envConfig.GEMINI_API_KEY,
-      httpOptions: { apiVersion: 'v1beta' },
-    });
+  constructor(private readonly deps: HybridEngineDeps) {
+    this.cfg = { ...defaultEngineConfig(), ...deps.config };
+    this.tts = deps.tts;
+    this.log = deps.logger ?? logger;
+    this.model =
+      deps.model ??
+      new GoogleGenAI({ apiKey: envConfig.GEMINI_API_KEY, httpOptions: { apiVersion: 'v1beta' } }).models;
+    this.preferredModel = this.cfg.textModel;
   }
 
-  async start(): Promise<void> {
-    logger.info('HybridVoiceEngine ready', {
-      mode: this.mode,
-      tts: this.ttsProvider,
-      models: [envConfig.TEXT_MODEL, ...envConfig.FALLBACK_MODELS],
-    });
+  private get callbacks(): VoiceEngineCallbacks {
+    return this.deps.callbacks;
   }
 
   isTurnActive(): boolean {
-    return this.activeTurns > 0;
+    return this.outstandingEpochs.includes(this.currentEpoch);
   }
 
   setTtsProvider(tts: TtsProvider): void {
-    this.ttsProvider = tts;
+    this.tts = tts;
   }
 
   seedTranscript(items: Array<{ role: 'user' | 'agent'; text: string }>): void {
@@ -128,358 +212,416 @@ export class HybridVoiceEngine implements VoiceEngine {
       seeded.push({ role: 'user', parts: [{ text: '[Session started]' }] });
     }
     for (const item of clean) {
-      seeded.push({
-        role: item.role === 'user' ? 'user' : 'model',
-        parts: [{ text: item.text }],
-      });
+      seeded.push({ role: item.role === 'user' ? 'user' : 'model', parts: [{ text: item.text }] });
     }
-    this.history = trimHistorySafely(seeded);
-  }
-
-  sendAudio(_pcm16k: Buffer): void {
-    // Raw 16k PCM continuous stream unused in hybrid mode; client sends VAD-segmented WAV utterances
+    this.history = trimHistorySafely(seeded, this.cfg.historyItems);
   }
 
   injectContext(note: string): void {
     if (!note.trim()) return;
     this.pendingContextNotes.push(note.trim());
-    if (this.pendingContextNotes.length > 4) {
-      this.pendingContextNotes.shift();
-    }
+    if (this.pendingContextNotes.length > 4) this.pendingContextNotes.shift();
   }
 
-  cancelOutput(newEpoch: number): void {
+  cancelOutput(newEpoch: number): string[] {
     this.currentEpoch = newEpoch;
-    if (this.activeAbort) {
-      this.activeAbort.abort();
-      this.activeAbort = null;
-    }
+    const planned = this.plannedCalls;
+    this.plannedCalls = [];
+    this.activeAbort?.abort();
+    this.activeAbort = null;
+    this.speechChain = Promise.resolve();
+    return planned;
   }
 
-  async synthesizeGreeting(text: string, epoch: number): Promise<void> {
-    if (this.mode !== 'hybrid' || this.ttsProvider !== 'gemini') return;
-    try {
-      const wav = await this.synthesizeGeminiTts(text, AbortSignal.timeout(7000));
-      if (wav && epoch === this.currentEpoch) {
-        this.callbacks.onWavAudio(wav, epoch);
-      } else if (epoch === this.currentEpoch) {
-        this.callbacks.onSpeakFallback(text, epoch);
-      }
-    } catch {
-      if (epoch === this.currentEpoch) {
-        this.callbacks.onSpeakFallback(text, epoch);
-      }
-    }
+  submitText(text: string, epoch: number): Promise<void> {
+    return this.enqueueTurn({ kind: 'text', text }, epoch);
   }
 
-  sendText(text: string, epoch: number): Promise<void> {
+  submitAudio(wav: Buffer, mimeType: string, epoch: number): Promise<void> {
+    return this.enqueueTurn({ kind: 'audio', wav, mimeType }, epoch);
+  }
+
+  speakStandalone(text: string, epoch: number): void {
+    this.callbacks.onAgentText(text, epoch);
+    this.speak(text, epoch, new AbortController().signal);
+  }
+
+  async stop(): Promise<void> {
+    this.activeAbort?.abort();
+    this.activeAbort = null;
+  }
+
+  private enqueueTurn(input: TurnInput, epoch: number): Promise<void> {
     this.currentEpoch = epoch;
-    this.turnQueue = this.turnQueue
-      .then(() => this.processUserParts([{ text }], epoch))
-      .catch((err) => {
-        logger.error('sendText turnQueue error recovered', { error: (err as Error).message });
+    this.outstandingEpochs.push(epoch);
+    const run = this.turnQueue
+      .then(() => this.runTurn(input, epoch))
+      .catch((err) => this.log.error('Turn crashed', { error: (err as Error).message }))
+      .finally(() => {
+        const idx = this.outstandingEpochs.indexOf(epoch);
+        if (idx >= 0) this.outstandingEpochs.splice(idx, 1);
       });
-    return this.turnQueue;
+    this.turnQueue = run;
+    return run;
   }
 
-  sendAudioUtterance(wavBuffer: Buffer, mimeType: string, epoch: number): Promise<void> {
-    this.currentEpoch = epoch;
-    this.turnQueue = this.turnQueue
-      .then(async () => {
-        if (epoch !== this.currentEpoch) return;
-        const abort = new AbortController();
-        this.activeAbort = abort;
-        let transcript = '';
-        try {
-          transcript = await this.transcribeAudio(wavBuffer, mimeType, abort.signal);
-        } catch (err) {
-          if (abort.signal.aborted) return;
-          logger.warn('Audio transcription failed; falling back to direct multimodal input', {
-            error: (err as Error).message,
-          });
-        }
-
-        if (epoch !== this.currentEpoch || abort.signal.aborted) return;
-
-        if (transcript) {
-          this.getState().lastUserTranscript = transcript;
-          this.callbacks.onUserText(transcript, true);
-          await this.processUserParts([{ text: transcript }], epoch);
-        } else {
-          const audioPart: Part = {
-            inlineData: { mimeType, data: wavBuffer.toString('base64') },
-          };
-          await this.processUserParts(
-            [
-              audioPart,
-              {
-                text: 'Listen to the user voice audio and respond concisely in context of the current EspoCRM screen.',
-              },
-            ],
-            epoch
-          );
-        }
-      })
-      .catch((err) => {
-        logger.error('sendAudioUtterance turnQueue error recovered', {
-          error: (err as Error).message,
-        });
-      });
-    return this.turnQueue;
+  private isLive(epoch: number, signal: AbortSignal): boolean {
+    return !signal.aborted && epoch === this.currentEpoch;
   }
 
-  private async transcribeAudio(
-    wavBuffer: Buffer,
-    mimeType: string,
-    signal: AbortSignal
-  ): Promise<string> {
-    const res = await this.ai.models.generateContent({
-      model: envConfig.FALLBACK_MODELS[0] || this.preferredModel,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { inlineData: { mimeType, data: wavBuffer.toString('base64') } },
-            {
-              text: 'Transcribe the spoken English or Vietnamese words in this audio verbatim. Return ONLY the transcript text, or an empty string if unintelligible/silence.',
-            },
-          ],
-        },
-      ],
-      config: {
-        abortSignal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
-        temperature: 0,
-      },
-    });
-    return (res.text || '').trim();
-  }
-
-  private async processUserParts(userParts: Part[], epoch: number): Promise<void> {
+  private async runTurn(input: TurnInput, epoch: number): Promise<void> {
     if (epoch !== this.currentEpoch) return;
-
-    this.activeTurns += 1;
     const abort = new AbortController();
     this.activeAbort = abort;
 
-    const stateSnapshot = this.getState();
-    const dom = stateSnapshot.domSnapshot;
+    try {
+      let parts: Part[];
+      if (input.kind === 'text') {
+        this.callbacks.onUserTurnStart({ kind: 'text', transcript: input.text }, epoch);
+        parts = [{ text: input.text }];
+      } else {
+        this.callbacks.onUserTurnStart({ kind: 'audio', transcript: null }, epoch);
+        let transcript: string | null = null;
+        try {
+          transcript = await this.transcribeAudio(input.wav, input.mimeType, abort.signal);
+        } catch (err) {
+          if (!this.isLive(epoch, abort.signal)) return;
+          this.log.warn('Transcription failed; sending audio to the model directly', {
+            error: (err as Error).message.slice(0, 160),
+          });
+        }
+        if (!this.isLive(epoch, abort.signal)) return;
+
+        if (transcript === '') {
+          // The STT model heard no speech: answer immediately instead of a full agent round-trip.
+          this.finishWithReply("Sorry, I didn't catch that. Could you say it again?", epoch, abort.signal);
+          await this.speechChain;
+          this.callbacks.onTurnEnd(epoch);
+          return;
+        }
+        if (transcript) {
+          this.callbacks.onUserTranscript(transcript, epoch);
+          parts = [{ text: transcript }];
+        } else {
+          // Transcript unknown: the save guard sees an empty utterance and will refuse consent.
+          parts = [
+            { inlineData: { mimeType: input.mimeType, data: input.wav.toString('base64') } },
+            { text: 'The user spoke this audio. Respond to it in the context of the current screen.' },
+          ];
+        }
+      }
+
+      await this.processUserParts(parts, epoch, abort);
+    } finally {
+      if (this.activeAbort === abort) this.activeAbort = null;
+    }
+  }
+
+  private async transcribeAudio(wav: Buffer, mimeType: string, signal: AbortSignal): Promise<string> {
+    const t0 = Date.now();
+    try {
+      const res = await this.model.generateContent({
+        model: this.cfg.sttModel,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType, data: wav.toString('base64') } },
+              {
+                text: 'Transcribe the spoken English or Vietnamese in this audio verbatim. Return ONLY the transcript. If there is no intelligible speech, return an empty string.',
+              },
+            ],
+          },
+        ],
+        config: {
+          abortSignal: AbortSignal.any([signal, AbortSignal.timeout(this.cfg.sttTimeoutMs)]),
+          temperature: 0,
+        },
+      });
+      this.reportModelCall('stt', this.cfg.sttModel, t0, true, res);
+      return (res.text || '').trim().replace(/^["']|["']$/g, '');
+    } catch (err) {
+      this.reportModelCall('stt', this.cfg.sttModel, t0, false, undefined, err);
+      throw err;
+    }
+  }
+
+  private reportModelCall(
+    kind: 'chat' | 'stt' | 'tts',
+    model: string,
+    t0: number,
+    ok: boolean,
+    res?: GenerateContentResponse,
+    err?: unknown
+  ): void {
+    this.callbacks.onModelCall({
+      kind,
+      model,
+      latencyMs: Date.now() - t0,
+      ok,
+      promptTokens: res?.usageMetadata?.promptTokenCount,
+      outputTokens: res?.usageMetadata?.candidatesTokenCount,
+      ...(err ? { error: (err as Error).message?.slice(0, 160) } : {}),
+    });
+  }
+
+  private closeInterruptedHistory(): void {
+    const last = this.history[this.history.length - 1];
+    if (last?.role === 'user') {
+      this.history.push({ role: 'model', parts: [{ text: '[interrupted by the user]' }] });
+    }
+  }
+
+  private async processUserParts(userParts: Part[], epoch: number, abort: AbortController): Promise<void> {
+    const state = this.deps.getState();
+    const dom = state.domSnapshot;
+    const filled = Object.fromEntries(Object.entries(dom.fields).filter(([, v]) => v.trim()));
     const contextHeader = [
-      `[LIVE SCREEN CONTEXT] Route=${dom.route}, URL=${dom.url}, Phase=${stateSnapshot.phase}, Fields=${JSON.stringify(dom.fields)}`,
+      `[LIVE SCREEN CONTEXT] route=${dom.route} phase=${state.phase} filledFields=${JSON.stringify(filled)}`,
       ...this.pendingContextNotes.splice(0),
     ].join('\n');
 
-    const turnParts: Part[] = [{ text: contextHeader }, ...userParts];
-    this.history.push({ role: 'user', parts: turnParts });
-    this.history = trimHistorySafely(this.history, 24);
+    // Every turn starts on the primary model; a fallback that won a race only sticks for this turn.
+    this.preferredModel = this.cfg.textModel;
+    this.history.push({ role: 'user', parts: [{ text: contextHeader }, ...userParts] });
+    this.history = trimHistorySafely(this.history, this.cfg.historyItems);
 
-    const MAX_TOOL_STEPS = 10;
     let finalReplyText = '';
-    const narratedParts: string[] = [];
+    let narrations = 0;
 
     try {
-      for (let step = 0; step < MAX_TOOL_STEPS; step++) {
-        if (abort.signal.aborted || epoch !== this.currentEpoch) {
-          return;
-        }
+      for (let step = 0; step < this.cfg.maxToolSteps; step++) {
+        if (!this.isLive(epoch, abort.signal)) return this.closeInterruptedHistory();
 
         const response = await this.generateWithFallback(abort.signal, true);
-        if (abort.signal.aborted || epoch !== this.currentEpoch) {
-          return;
-        }
+        if (!this.isLive(epoch, abort.signal)) return this.closeInterruptedHistory();
 
         const candidateContent = response.candidates?.[0]?.content;
         const functionCalls = response.functionCalls ?? [];
-
-        if (candidateContent) {
-          this.history.push(candidateContent);
-        }
-
-        const stepText = stripSpeechFormatting(response.text || '');
+        if (candidateContent) this.history.push(candidateContent);
+        const stepText = stripSpeechFormatting(responseText(response));
 
         if (functionCalls.length === 0) {
           finalReplyText = stepText;
           break;
         }
 
-        // Voice-Screen Sync: if model emitted a narration sentence before calling tools,
-        // emit & speak it immediately BEFORE executing Playwright steps.
-        if (stepText && narratedParts.length < 3) {
-          const safeNarration = sanitizePrematureSaveClaim(stepText, this.getState().phase);
-          narratedParts.push(safeNarration);
-          this.emitAndSpeak(safeNarration, epoch, abort.signal).catch(() => {});
+        // Narrate before acting, so speech leads the screen instead of lagging behind it.
+        if (stepText && narrations < this.cfg.maxNarrations) {
+          narrations += 1;
+          const narration = sanitizePrematureSaveClaim(stepText, this.deps.getState().phase);
+          this.callbacks.onAgentText(narration, epoch);
+          this.speak(narration, epoch, abort.signal);
         }
 
-        // Execute every tool call strictly sequentially, and ALWAYS append matching functionResponse parts
+        const labels = functionCalls.map((fc) => `${fc.name}(${JSON.stringify(fc.args ?? {}).slice(0, 60)})`);
         const responseParts: Part[] = [];
         for (let i = 0; i < functionCalls.length; i++) {
           const fc = functionCalls[i];
-          const callId = fc.id || `call_${epoch}_${step}_${i}`;
           const name = fc.name || 'unknown';
-          const args = (fc.args as Record<string, unknown>) || {};
-
+          const callId = fc.id || `call_${epoch}_${step}_${i}`;
           let output: Record<string, unknown>;
-          if (abort.signal.aborted || epoch !== this.currentEpoch) {
+          if (!this.isLive(epoch, abort.signal)) {
             output = {
               ok: false,
               status: 'cancelled_before_start',
-              llm_instruction: 'Cancelled because the user interrupted.',
+              llm_instruction: 'Not executed: the user interrupted before this action started.',
             };
           } else {
-            output = await this.executeTool(callId, name, args);
+            this.plannedCalls = labels.slice(i + 1);
+            const result = await this.deps.executeTool(callId, name, (fc.args as Record<string, unknown>) ?? {});
+            output = toModelPayload(result);
           }
-
-          responseParts.push({
-            functionResponse: {
-              id: fc.id,
-              name,
-              response: { output },
-            },
-          });
+          responseParts.push({ functionResponse: { id: fc.id, name, response: { output } } });
         }
-
+        this.plannedCalls = [];
         this.history.push({ role: 'user', parts: responseParts });
       }
 
-      // If loop hit step cap while still calling tools, force one final spoken summary without tools
-      if (!finalReplyText && !abort.signal.aborted && epoch === this.currentEpoch) {
-        const summaryResp = await this.generateWithFallback(abort.signal, false);
-        finalReplyText = stripSpeechFormatting(summaryResp.text || '');
+      if (!finalReplyText && this.isLive(epoch, abort.signal)) {
+        // Step cap reached (or the model returned no text): force a spoken summary without tools.
+        const summary = await this.generateWithFallback(abort.signal, false);
+        if (!this.isLive(epoch, abort.signal)) return this.closeInterruptedHistory();
+        const content = summary.candidates?.[0]?.content;
+        if (content) this.history.push(content);
+        finalReplyText = stripSpeechFormatting(responseText(summary));
       }
     } catch (err) {
-      if (abort.signal.aborted || epoch !== this.currentEpoch) {
-        return;
-      }
-      logger.error('HybridVoiceEngine turn failed', { error: (err as Error).message });
-      const errMsg = 'I ran into a temporary connection hiccup. Could you repeat that last request?';
-      this.callbacks.onAgentText(errMsg, epoch, this.ttsProvider === 'browser');
-      this.callbacks.onTurnEnd(epoch);
+      if (!this.isLive(epoch, abort.signal)) return this.closeInterruptedHistory();
+      this.log.error('Agent turn failed', { error: (err as Error).message.slice(0, 300) });
+      this.closeInterruptedHistory();
+      this.finishWithReply(
+        'Sorry, I hit a connection problem talking to the model. The screen is unchanged since my last step. Could you repeat that?',
+        epoch,
+        abort.signal
+      );
+      await this.speechChain;
+      if (this.isLive(epoch, abort.signal)) this.callbacks.onTurnEnd(epoch);
       return;
     } finally {
-      this.activeTurns = Math.max(0, this.activeTurns - 1);
-      if (this.activeAbort === abort) {
-        this.activeAbort = null;
-      }
+      this.plannedCalls = [];
     }
 
-    if (abort.signal.aborted || epoch !== this.currentEpoch) {
+    if (!this.isLive(epoch, abort.signal)) return;
+    this.finishWithReply(this.finalizeReply(finalReplyText), epoch, abort.signal);
+    await this.speechChain;
+    if (this.isLive(epoch, abort.signal)) this.callbacks.onTurnEnd(epoch);
+  }
+
+  /**
+   * Server-side guarantees on the final spoken reply:
+   * - no "it's saved" claim before the save was verified;
+   * - if the agent asked the save question this turn, the user actually hears the on-screen values
+   *   and an explicit "Shall I save this contact?" — so a "yes" in the next turn has a clear referent.
+   */
+  finalizeReply(text: string): string {
+    const state = this.deps.getState();
+    let out = sanitizePrematureSaveClaim(text, state.phase);
+    const q = state.saveQuestion;
+    if (q && q.turnSeq === state.userTurnSeq) {
+      const lastName = state.domSnapshot.fields.lastName.trim().toLowerCase();
+      if (lastName && !out.toLowerCase().includes(lastName)) {
+        out = `${out} Here is what's on screen: ${q.summary}.`.trim();
+      }
+      if (!SAVE_QUESTION_RE.test(out)) out = `${out} Shall I save this contact?`.trim();
+    }
+    return out || 'Done on screen. What would you like to do next?';
+  }
+
+  private finishWithReply(text: string, epoch: number, signal: AbortSignal): void {
+    this.callbacks.onAgentText(text, epoch);
+    this.speak(text, epoch, signal);
+  }
+
+  /** Synthesizes immediately (in parallel with later clips) but delivers clips strictly in order. */
+  private speak(text: string, epoch: number, signal: AbortSignal): void {
+    if (!text || this.tts === 'none' || !this.isLive(epoch, signal)) return;
+    const clipId = ++this.clipSeq;
+
+    if (this.tts === 'browser') {
+      this.speechChain = this.speechChain.then(() => {
+        if (this.isLive(epoch, signal)) this.callbacks.onBrowserSpeak(text, epoch, clipId);
+      });
       return;
     }
 
-    if (!finalReplyText) {
-      finalReplyText = 'I updated the screen. How would you like to proceed?';
-    }
-
-    finalReplyText = sanitizePrematureSaveClaim(finalReplyText, this.getState().phase);
-    await this.emitAndSpeak(finalReplyText, epoch, abort.signal);
-
-    if (!abort.signal.aborted && epoch === this.currentEpoch) {
-      this.callbacks.onTurnEnd(epoch);
-    }
+    const synth = this.synthesizeGeminiTts(text, signal).catch(() => null);
+    this.speechChain = this.speechChain.then(async () => {
+      const wav = await synth;
+      if (!this.isLive(epoch, signal)) return;
+      if (wav) this.callbacks.onWavClip(text, wav, epoch, clipId);
+      else this.callbacks.onBrowserSpeak(text, epoch, clipId);
+    });
   }
 
-  private async emitAndSpeak(text: string, epoch: number, signal: AbortSignal): Promise<void> {
-    if (signal.aborted || epoch !== this.currentEpoch) return;
-    const useGeminiTts = this.mode === 'hybrid' && this.ttsProvider === 'gemini';
+  /**
+   * Calls the preferred model; on a retryable error moves to the next model immediately, and if a
+   * model is merely slow (no answer after `hedgeAfterMs`) races the next model in parallel. The first
+   * successful response wins and the others are aborted. Model calls have no side effects (tools run
+   * only after a response is accepted), so racing them is safe.
+   */
+  private generateWithFallback(signal: AbortSignal, allowTools: boolean): Promise<GenerateContentResponse> {
+    const candidates = [...new Set([this.preferredModel, this.cfg.textModel, ...this.cfg.fallbackModels])];
+    const config = {
+      systemInstruction: SYSTEM_PROMPT,
+      temperature: 0.25,
+      tools: [{ functionDeclarations: GEMINI_FUNCTION_DECLARATIONS }],
+      ...(allowTools ? {} : { toolConfig: { functionCallingConfig: { mode: FunctionCallingConfigMode.NONE } } }),
+    };
 
-    // Always emit the transcript bubble ONCE
-    this.callbacks.onAgentText(text, epoch, !useGeminiTts && this.ttsProvider === 'browser');
-    if (!useGeminiTts) return;
+    return new Promise<GenerateContentResponse>((resolve, reject) => {
+      if (signal.aborted) return reject(new Error('Aborted'));
+      const racers = new Map<string, AbortController>();
+      let next = 0;
+      let settled = false;
+      let lastError: unknown = new Error('All Gemini models failed');
+      let hedgeTimer: NodeJS.Timeout | null = null;
 
-    try {
-      const wav = await this.synthesizeGeminiTts(text, signal);
-      if (signal.aborted || epoch !== this.currentEpoch) return;
-      if (wav) {
-        this.callbacks.onWavAudio(wav, epoch);
-      } else {
-        this.callbacks.onSpeakFallback(text, epoch);
-      }
-    } catch (err) {
-      if (!signal.aborted && epoch === this.currentEpoch) {
-        logger.warn('Gemini TTS failed, triggering browser TTS fallback', {
-          error: (err as Error).message,
-        });
-        this.callbacks.onSpeakFallback(text, epoch);
-      }
-    }
-  }
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (hedgeTimer) clearTimeout(hedgeTimer);
+        signal.removeEventListener('abort', onAbort);
+        fn();
+      };
+      const onAbort = () => {
+        racers.forEach((c) => c.abort());
+        finish(() => reject(new Error('Aborted')));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
 
-  private async generateWithFallback(signal: AbortSignal, allowTools: boolean) {
-    const rawList = [this.preferredModel, envConfig.TEXT_MODEL, ...envConfig.FALLBACK_MODELS];
-    const candidates = [...new Set(rawList)];
-    let lastError: unknown;
+      const launch = (reason: 'first' | 'error' | 'hedge') => {
+        if (settled || next >= candidates.length) return;
+        const model = candidates[next++];
+        const ctrl = new AbortController();
+        racers.set(model, ctrl);
+        if (reason !== 'first') this.log.warn('Starting fallback model', { model, reason });
+        const t0 = Date.now();
 
-    for (const model of candidates) {
-      if (signal.aborted) throw new Error('Aborted');
-      try {
-        const res = await this.ai.models.generateContent({
-          model,
-          contents: this.history,
-          config: {
-            abortSignal: AbortSignal.any([signal, AbortSignal.timeout(14000)]),
-            systemInstruction: SYSTEM_PROMPT,
-            temperature: 0.25,
-            tools: [{ functionDeclarations: GEMINI_FUNCTION_DECLARATIONS }],
-            ...(allowTools
-              ? {}
-              : {
-                  toolConfig: {
-                    functionCallingConfig: { mode: FunctionCallingConfigMode.NONE },
-                  },
-                }),
-          },
-        });
-        this.preferredModel = model;
-        return res;
-      } catch (err) {
-        lastError = err;
-        if (signal.aborted) throw err;
-        if (!isRetryableError(err)) throw err;
-        logger.warn(`Model ${model} failed (retryable), trying fallback`, {
-          error: (err as Error).message.slice(0, 140),
-        });
-      }
-    }
+        this.model
+          .generateContent({
+            model,
+            contents: this.history,
+            config: {
+              ...config,
+              abortSignal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(this.cfg.llmTimeoutMs)]),
+            },
+          })
+          .then((res) => {
+            racers.delete(model);
+            if (settled) return;
+            this.reportModelCall('chat', model, t0, true, res);
+            this.preferredModel = model;
+            racers.forEach((c) => c.abort());
+            finish(() => resolve(res));
+          })
+          .catch((err) => {
+            racers.delete(model);
+            if (settled) return;
+            this.reportModelCall('chat', model, t0, false, undefined, err);
+            lastError = err;
+            if (isRetryableError(err)) launch('error');
+            if (racers.size === 0) finish(() => reject(lastError));
+          });
 
-    throw lastError instanceof Error ? lastError : new Error('All Gemini models failed');
+        if (hedgeTimer) clearTimeout(hedgeTimer);
+        if (next < candidates.length && this.cfg.hedgeAfterMs > 0) {
+          hedgeTimer = setTimeout(() => launch('hedge'), this.cfg.hedgeAfterMs);
+        }
+      };
+
+      launch('first');
+    });
   }
 
   private async synthesizeGeminiTts(text: string, signal: AbortSignal): Promise<Buffer | null> {
-    const models = [envConfig.TTS_MODEL, envConfig.TTS_FALLBACK_MODEL];
-    for (const model of models) {
+    for (const model of this.cfg.ttsModels) {
       if (signal.aborted) return null;
+      const t0 = Date.now();
       try {
-        const ttsRes = await this.ai.models.generateContent({
+        const res = await this.model.generateContent({
           model,
           contents: text,
           config: {
-            abortSignal: AbortSignal.any([signal, AbortSignal.timeout(7000)]),
+            abortSignal: AbortSignal.any([signal, AbortSignal.timeout(this.cfg.ttsTimeoutMs)]),
             responseModalities: [Modality.AUDIO],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: envConfig.VOICE_NAME },
-              },
-            },
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: this.cfg.voiceName } } },
           },
         });
-        const inline = ttsRes.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        const inline = res.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        this.reportModelCall('tts', model, t0, Boolean(inline?.data), res);
         if (!inline?.data) continue;
         const raw = Buffer.from(inline.data, 'base64');
         const mime = (inline.mimeType || '').toLowerCase();
         if (mime.includes('wav')) return raw;
-        if (mime.includes('l16') || mime.includes('pcm')) {
-          return wrapPcm24kAsWav(raw, 24000);
-        }
-        return raw;
+        const rate = /rate=(\d+)/.exec(mime);
+        return wrapPcmAsWav(raw, rate ? Number(rate[1]) : 24000);
       } catch (err) {
+        this.reportModelCall('tts', model, t0, false, undefined, err);
         if (signal.aborted) return null;
-        logger.warn(`TTS model ${model} failed`, { error: (err as Error).message.slice(0, 120) });
+        this.log.warn('TTS model failed', { model, error: (err as Error).message?.slice(0, 120) });
       }
     }
     return null;
-  }
-
-  async stop(): Promise<void> {
-    this.activeAbort?.abort();
-    this.activeAbort = null;
   }
 }

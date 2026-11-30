@@ -14,6 +14,7 @@ export const CONTACT_FIELDS = [
 ] as const;
 
 export type ContactFieldName = (typeof CONTACT_FIELDS)[number];
+export type ContactFields = Record<ContactFieldName, string>;
 
 export type EspoRoute =
   | 'login'
@@ -21,8 +22,6 @@ export type EspoRoute =
   | 'contact_list'
   | 'contact_create'
   | 'contact_view'
-  | 'opportunity_list'
-  | 'opportunity_create'
   | 'other';
 
 export type WorkflowPhase =
@@ -49,7 +48,7 @@ export interface ScreenSnapshot {
   url: string;
   route: EspoRoute;
   pageTitle: string;
-  fields: Record<ContactFieldName, string>;
+  fields: ContactFields;
   requiredMissing: string[];
   validationErrors: string[];
   duplicateModalOpen: boolean;
@@ -60,11 +59,28 @@ export interface ScreenSnapshot {
 export interface TraceEntry {
   seq: number;
   ts: string;
-  kind: 'user' | 'agent' | 'tool' | 'interrupt' | 'guard' | 'dom';
+  kind: 'user' | 'agent' | 'tool' | 'interrupt' | 'guard' | 'dom' | 'model' | 'error';
   name: string;
   detail: string;
   latencyMs?: number;
   ok?: boolean;
+}
+
+/** Identity used to detect whether a save attempt already produced a record. */
+export interface ContactFingerprint {
+  firstName: string;
+  lastName: string;
+  email: string;
+}
+
+/**
+ * The server-side record that the agent read the form back to the user and asked whether to save.
+ * A later "yes" only counts if it answers THIS question (next user turn) about THESE values (hash).
+ */
+export interface SaveQuestion {
+  turnSeq: number;
+  hash: string;
+  summary: string;
 }
 
 export interface SessionState {
@@ -75,16 +91,20 @@ export interface SessionState {
   lastMutationTurnSeq: number;
   confirmEpoch: number;
   confirmedHash: string | null;
-  confirmedFieldsSnapshot: Record<ContactFieldName, string> | null;
+  confirmedFieldsSnapshot: ContactFields | null;
+  saveQuestion: SaveQuestion | null;
   duplicateWarnedTurnSeq: number;
+  /** Set when Save was clicked but neither success nor failure could be observed. */
+  uncertainSave: (ContactFingerprint & { attemptedAt: string }) | null;
   domSnapshot: ScreenSnapshot;
+  /** Verbatim text of the current user turn; '' when unknown (e.g. audio that failed to transcribe). */
   lastUserTranscript: string;
   agentSpokenSoFar: string;
   droppedActions: string[];
   traces: TraceEntry[];
 }
 
-export function createEmptyFields(): Record<ContactFieldName, string> {
+export function createEmptyFields(): ContactFields {
   return {
     salutation: '',
     firstName: '',
@@ -122,7 +142,9 @@ export function createInitialSessionState(sessionId: string, url = ''): SessionS
     confirmEpoch: -1,
     confirmedHash: null,
     confirmedFieldsSnapshot: null,
+    saveQuestion: null,
     duplicateWarnedTurnSeq: -1,
+    uncertainSave: null,
     domSnapshot: createInitialSnapshot(url),
     lastUserTranscript: '',
     agentSpokenSoFar: '',
@@ -131,10 +153,31 @@ export function createInitialSessionState(sessionId: string, url = ''): SessionS
   };
 }
 
-export function computeFormHash(fields: Partial<Record<ContactFieldName, string>>): string {
+/**
+ * Change-detection hash over the normalized form values (SHA-256, truncated to 64 bits).
+ * It is not a security primitive: it only proves "the values on screen are the values the user
+ * confirmed", so any edit — by the agent, the user, or the page — invalidates a confirmation.
+ */
+export function computeFormHash(fields: Partial<ContactFields>): string {
   const normalized: Record<string, string> = {};
   for (const key of CONTACT_FIELDS) {
     normalized[key] = (fields[key] ?? '').trim();
   }
   return crypto.createHash('sha256').update(JSON.stringify(normalized)).digest('hex').slice(0, 16);
+}
+
+export function fingerprintOf(fields: ContactFields): ContactFingerprint {
+  return {
+    firstName: fields.firstName.trim(),
+    lastName: fields.lastName.trim(),
+    email: fields.email.trim().toLowerCase(),
+  };
+}
+
+export function sameFingerprint(a: ContactFingerprint, b: ContactFingerprint): boolean {
+  return (
+    a.firstName.toLowerCase() === b.firstName.toLowerCase() &&
+    a.lastName.toLowerCase() === b.lastName.toLowerCase() &&
+    a.email.toLowerCase() === b.email.toLowerCase()
+  );
 }

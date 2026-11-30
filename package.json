@@ -1,20 +1,28 @@
 {
   "name": "cedric-espocrm-voice-agent",
   "version": "1.0.0",
-  "description": "Live voice-driven AI onboarding agent operating EspoCRM via Playwright CDP screencast and Gemini Live API",
+  "description": "Voice-driven AI agent that operates EspoCRM in a real Playwright browser, with a server-enforced confirm-before-save guard",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev:server": "tsx watch src/server/server.ts",
     "dev:web": "vite",
     "build:web": "vite build",
     "build:server": "tsc -p tsconfig.server.json",
-    "build": "pnpm run build:web && pnpm run build:server",
+    "build": "pnpm run clean && pnpm run build:web && pnpm run build:server",
     "start": "node dist/server/server.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "pnpm run typecheck && pnpm run test",
+    "smoke:driver": "tsx scripts/driver-smoke.ts",
+    "test:e2e": "tsx scripts/e2e-ws-test.ts",
+    "bench:latency": "tsx scripts/latency-bench.ts",
     "probe:gemini": "tsx scripts/probe-gemini.ts",
-    "probe:espo": "tsx scripts/probe-espo.ts",
-    "test:e2e": "tsx scripts/e2e-ws-test.ts"
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

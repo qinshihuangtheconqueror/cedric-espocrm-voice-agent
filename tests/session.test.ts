@@ -1,0 +1,211 @@
+import type { Content } from '@google/genai';
+import { afterEach, describe, expect, it } from 'vitest';
+import { MetricsRegistry } from '../src/common/metrics.js';
+import { DemoSession, type ManualInputSink } from '../src/server/session.js';
+import { HybridVoiceEngine } from '../src/voice/hybrid.js';
+import { FakeEspo, FakeSocket, modelReply, ScriptedModel, sleep, waitUntil } from './helpers/fakes.js';
+
+const sessions: DemoSession[] = [];
+
+async function startSession(opts: { idleTimeoutMs?: number; inputSink?: ManualInputSink } = {}) {
+  const espo = new FakeEspo();
+  const socket = new FakeSocket();
+  const model = new ScriptedModel();
+  const metrics = new MetricsRegistry();
+  const session = new DemoSession(socket, {
+    driver: espo,
+    metrics,
+    initialTts: 'none',
+    greeting: null,
+    idleTimeoutMs: opts.idleTimeoutMs ?? 60_000,
+    manualSyncDelayMs: 5,
+    inputSink: opts.inputSink,
+    createEngine: (args) =>
+      new HybridVoiceEngine({ ...args, model, config: { textModel: 'm', fallbackModels: [], sttModel: 'stt' } }),
+  });
+  sessions.push(session);
+  await session.init();
+  const send = (event: Record<string, unknown>) => session.handleRawMessage(JSON.stringify(event), false);
+  return { espo, socket, model, metrics, session, send, state: session.getStateForTest() };
+}
+
+afterEach(async () => {
+  await Promise.all(sessions.splice(0).map((s) => s.destroy()));
+});
+
+const fillJohn = [
+  modelReply('Opening the form.', [
+    { name: 'open_create_contact_form' },
+    { name: 'fill_contact_field', args: { field: 'firstName', value: 'John' } },
+    { name: 'fill_contact_field', args: { field: 'lastName', value: 'Smith' } },
+    { name: 'fill_contact_field', args: { field: 'email', value: 'john@example.com' } },
+  ]),
+];
+
+describe('DemoSession end to end (fake browser, scripted model)', () => {
+  it('creates a contact only after the user answers the read-back question', async () => {
+    const t = await startSession();
+    t.model.chat = [
+      ...fillJohn,
+      modelReply('', [{ name: 'request_save_confirmation' }]),
+      modelReply('I entered John Smith with email john@example.com. Shall I save this contact?'),
+    ];
+    await t.send({ type: 'text', text: 'Create John Smith, john@example.com' });
+    expect(t.espo.records).toHaveLength(0);
+    expect(t.state.saveQuestion?.turnSeq).toBe(1);
+
+    t.model.chat = [
+      modelReply('', [{ name: 'confirm_contact_details' }]),
+      modelReply('', [{ name: 'save_contact' }]),
+      modelReply('Saved! John Smith is now in EspoCRM.'),
+    ];
+    await t.send({ type: 'text', text: 'Yes, save it' });
+    expect(t.espo.records).toHaveLength(1);
+    expect(t.state.phase).toBe('VERIFIED');
+
+    const states = t.socket.events('state.changed').map((e) => e.statusLabel);
+    expect(states).toContain('Waiting for your answer');
+    expect(states.at(-1)).toBe('Contact Saved');
+    const turnMetrics = t.socket.events('turn.metrics');
+    expect(turnMetrics).toHaveLength(2);
+    expect(turnMetrics[1].toolCalls).toBe(2);
+    expect(t.metrics.summary().stages.endMs.n).toBe(2);
+  });
+
+  it('a model that "confirms" on an unrelated okay cannot save', async () => {
+    const t = await startSession();
+    t.model.chat = [...fillJohn, modelReply('Do you want to add a phone number?')];
+    await t.send({ type: 'text', text: 'Create John Smith, john@example.com' });
+
+    t.model.chat = [
+      modelReply('', [{ name: 'confirm_contact_details' }, { name: 'save_contact' }]),
+      modelReply('Let me read it back first.'),
+    ];
+    await t.send({ type: 'text', text: 'okay' });
+    expect(t.espo.saveClicks).toBe(0);
+    const tools = t.socket.events('tool.event').filter((e) => e.status === 'blocked').map((e) => e.tool);
+    expect(tools).toEqual(['confirm_contact_details', 'save_contact']);
+  });
+
+  it('audio whose transcription failed can never count as consent (stale "okay" is not reused)', async () => {
+    const t = await startSession();
+    t.model.chat = [...fillJohn, modelReply('', [{ name: 'request_save_confirmation' }]), modelReply('Shall I save John Smith?')];
+    await t.send({ type: 'text', text: 'Okay, create John Smith, john@example.com' });
+    expect(t.state.lastUserTranscript).toMatch(/^Okay/);
+
+    t.model.stt = async () => {
+      throw new Error('fetch failed');
+    };
+    t.model.chat = [
+      modelReply('', [{ name: 'confirm_contact_details' }]),
+      modelReply('Sorry, could you say yes or no?'),
+    ];
+    await t.send({ type: 'audio_utterance', mimeType: 'audio/wav', dataBase64: Buffer.alloc(600).toString('base64') });
+
+    expect(t.state.userTurnSeq).toBe(2);
+    expect(t.state.lastUserTranscript).toBe('');
+    expect(t.state.phase).not.toBe('AWAIT_CONFIRM');
+    const blocked = t.socket.events('tool.event').find((e) => e.tool === 'confirm_contact_details' && e.status === 'blocked');
+    expect(blocked?.note).toMatch(/no transcript/);
+  });
+
+  it('barge-in mid-action: in-flight step finishes, planned steps are dropped and reported, model is re-grounded', async () => {
+    const t = await startSession();
+    t.espo.fillDelayMs = 30;
+    t.model.chat = [
+      modelReply('', [{ name: 'open_create_contact_form' }]),
+      modelReply('', [
+        { name: 'fill_contact_field', args: { field: 'firstName', value: 'John' } },
+        { name: 'fill_contact_field', args: { field: 'lastName', value: 'Smith' } },
+        { name: 'fill_contact_field', args: { field: 'email', value: 'john@example.com' } },
+      ]),
+    ];
+    const turn = t.send({ type: 'text', text: 'Create John Smith, john@example.com' });
+    await waitUntil(() => t.espo.fillCalls.length === 1);
+
+    t.model.chat = [modelReply('Sure, the first name is now Jon.', [])];
+    await t.send({ type: 'interrupt', spokenSoFar: 'Filling in', reason: 'mic_vad' });
+    await turn;
+
+    expect(t.espo.fillCalls.map((c) => c.field)).toEqual(['firstName']);
+    const interrupted = t.socket.events('voice.interrupted')[0];
+    expect(interrupted.droppedActions).toHaveLength(2);
+    expect(interrupted.droppedActions.join()).toMatch(/lastName.*email/);
+
+    await t.send({ type: 'text', text: 'Wait, it is Jon without an h' });
+    const contents = t.model.chatRequests.at(-1)!.contents as Content[];
+    const lastUser = JSON.stringify(contents.at(-1));
+    expect(lastUser).toContain('INTERRUPT CONTEXT');
+    expect(lastUser).toContain('firstName=\\"John\\"');
+    expect(lastUser).toContain('CANCELLED');
+  });
+
+  it('rejects malformed and non-allowlisted client events', async () => {
+    const t = await startSession();
+    await t.session.handleRawMessage('{not json', false);
+    await t.send({ type: 'key', action: 'down', key: 'F12' });
+    await t.send({ type: 'text', text: '' });
+    await t.send({ type: 'teleport' });
+    await t.session.handleRawMessage(Buffer.from([1, 2, 3]), true);
+    const errors = t.socket.events('error');
+    expect(errors).toHaveLength(5);
+    expect(errors.every((e) => e.code === 'BAD_EVENT')).toBe(true);
+    expect(t.model.chatRequests).toHaveLength(0);
+  });
+
+  it('pauses manual canvas input while the agent is acting, and applies it when idle', async () => {
+    const applied: string[] = [];
+    const sink: ManualInputSink = {
+      dispatchMouse: async (action) => {
+        applied.push(action);
+      },
+      dispatchWheel: async () => {},
+      dispatchKey: async () => {},
+    };
+    const t = await startSession({ inputSink: sink });
+    t.espo.fillDelayMs = 40;
+    t.model.chat = [
+      modelReply('', [{ name: 'open_create_contact_form' }]),
+      modelReply('', [{ name: 'fill_contact_field', args: { field: 'lastName', value: 'Smith' } }]),
+      modelReply('Done.'),
+    ];
+    const turn = t.send({ type: 'text', text: 'Last name Smith' });
+    await waitUntil(() => t.espo.fillCalls.length === 1);
+    await t.send({ type: 'mouse', action: 'click', x: 10, y: 10 });
+    expect(applied).toEqual([]);
+    expect(t.socket.events('input.blocked')).toHaveLength(1);
+    await turn;
+
+    await t.send({ type: 'mouse', action: 'click', x: 10, y: 10 });
+    expect(applied).toEqual(['click']);
+  });
+
+  it('manual edits on the screen cancel a pending save question', async () => {
+    const t = await startSession({
+      inputSink: { dispatchMouse: async () => {}, dispatchWheel: async () => {}, dispatchKey: async () => {} },
+    });
+    t.model.chat = [...fillJohn, modelReply('', [{ name: 'request_save_confirmation' }]), modelReply('Shall I save John Smith?')];
+    await t.send({ type: 'text', text: 'Create John Smith, john@example.com' });
+    expect(t.state.saveQuestion).not.toBeNull();
+
+    t.espo.fields.lastName = 'Smyth'; // the user typed on the canvas
+    await t.send({ type: 'key', action: 'up', key: 'h' });
+    await waitUntil(() => t.state.saveQuestion === null);
+    expect(t.socket.events('state.changed').at(-1)?.statusLabel).toBe('Screen changed by you');
+  });
+
+  it('closes idle sessions to free the browser slot', async () => {
+    const t = await startSession({ idleTimeoutMs: 20 });
+    await sleep(60);
+    expect(t.socket.closed?.code).toBe(4000);
+    expect(t.socket.events('error').at(-1)?.code).toBe('IDLE_TIMEOUT');
+  });
+
+  it('answers NOT_READY to events that arrive before the browser is up', async () => {
+    const socket = new FakeSocket();
+    const session = new DemoSession(socket, { driver: new FakeEspo(), greeting: null, initialTts: 'none' });
+    sessions.push(session);
+    await session.handleRawMessage(JSON.stringify({ type: 'text', text: 'hello' }), false);
+    expect(socket.events('error')[0].code).toBe('NOT_READY');
+  });
+});

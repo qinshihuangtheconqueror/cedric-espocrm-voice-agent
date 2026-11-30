@@ -1,499 +1,532 @@
 import crypto from 'node:crypto';
-import type { WebSocket } from 'ws';
-import { EspoBrowserDriver } from '../browser/espo.js';
+import type { Page } from 'playwright';
 import { ScreencastBridge } from '../browser/screencast.js';
 import { envConfig } from '../common/config.js';
-import { createLogger } from '../common/logger.js';
+import { createLogger, type Logger } from '../common/logger.js';
+import { metricsRegistry, TurnMetricsTracker, type MetricsRegistry } from '../common/metrics.js';
+import { NOOP_TRACE, type TraceSink } from '../common/trace.js';
 import { ActionQueue } from '../core/actions.js';
 import {
   BINARY_FRAME,
+  parseClientEvent,
+  WAV_HEADER_BYTES,
   type ClientEvent,
-  type ServerEvent,
+  type ServerEventPayload,
   type TtsProvider,
-  type VoiceMode,
 } from '../core/events.js';
 import { invalidateConfirmation, StuckDetector } from '../core/guard.js';
 import { buildInterruptContextNote } from '../core/prompt.js';
 import { createInitialSessionState, type SessionState, type TraceEntry } from '../core/state.js';
-import { ToolRouter } from '../core/tools.js';
-import type { VoiceEngine } from '../voice/engine.js';
+import { ToolRouter, type IBrowserDriver, type ToolEvent } from '../core/tools.js';
+import type { ToolCallExecutor, VoiceEngine, VoiceEngineCallbacks } from '../voice/engine.js';
 import { HybridVoiceEngine } from '../voice/hybrid.js';
-import { GeminiLiveEngine } from '../voice/live.js';
 
-const logger = createLogger('DemoSession');
+/** Minimal WebSocket surface the session needs (satisfied by `ws`, and by fakes in tests). */
+export interface SessionSocket {
+  readonly readyState: number;
+  readonly bufferedAmount: number;
+  send(data: string | Buffer): void;
+  close(code?: number, reason?: string): void;
+}
+
+export interface SessionBrowserDriver extends IBrowserDriver {
+  /** Opens the session's browser page; returns null when there is no real page (tests). */
+  launch(): Promise<Page | null>;
+  close(): Promise<void>;
+  onPageReplaced?(listener: (page: Page) => void): void;
+}
+
+export interface EngineFactoryArgs {
+  getState: () => SessionState;
+  executeTool: ToolCallExecutor;
+  callbacks: VoiceEngineCallbacks;
+  tts: TtsProvider;
+  logger: Logger;
+}
+
+export interface SessionDeps {
+  driver: SessionBrowserDriver;
+  createEngine?: (args: EngineFactoryArgs) => VoiceEngine;
+  /** Creates the per-session trace sink (JSONL + failure screenshots). Defaults to no tracing. */
+  createTrace?: (sessionId: string) => TraceSink;
+  metrics?: MetricsRegistry;
+  idleTimeoutMs?: number;
+  initialTts?: TtsProvider;
+  greeting?: string | null;
+  /** Debounce before re-reading the DOM after manual input on the canvas. */
+  manualSyncDelayMs?: number;
+  /** Receives manual canvas input when there is no real screencast (tests). */
+  inputSink?: ManualInputSink;
+}
+
+/** Where manual mouse / wheel / keyboard input from the canvas is delivered. */
+export interface ManualInputSink {
+  dispatchMouse(action: 'down' | 'up' | 'click', x: number, y: number, button?: 'left' | 'right'): Promise<void>;
+  dispatchWheel(deltaX: number, deltaY: number): Promise<void>;
+  dispatchKey(action: 'down' | 'up', key: string, text?: string): Promise<void>;
+}
+
+const WS_OPEN = 1;
+const SCREENCAST_BACKPRESSURE_BYTES = 512_000;
+const INPUT_BLOCKED_NOTICE_MS = 1500;
+const DEFAULT_GREETING =
+  "Hi, I'm Cedric, your EspoCRM guide. Ask me to walk you through creating a contact, or just tell me the contact's details.";
 
 export class DemoSession {
   readonly id = crypto.randomUUID().slice(0, 8);
   private seq = 1;
   private readonly state: SessionState;
   private readonly queue = new ActionQueue();
-  private readonly stuck = new StuckDetector(3, 12, 4);
-  private readonly browser = new EspoBrowserDriver();
-  private screencast: ScreencastBridge | null = null;
+  private readonly stuck = new StuckDetector();
+  private readonly driver: SessionBrowserDriver;
   private readonly toolRouter: ToolRouter;
-  private engine!: VoiceEngine;
-  private mode: VoiceMode = envConfig.DEFAULT_VOICE_MODE === 'text' ? 'text' : 'hybrid';
-  private ttsProvider: TtsProvider = 'gemini';
+  private readonly trace: TraceSink;
+  private readonly metrics: TurnMetricsTracker;
+  private readonly log: Logger;
+  private screencast: ScreencastBridge | null = null;
+  private engine: VoiceEngine | null = null;
+  private tts: TtsProvider;
   private transcriptLog: Array<{ role: 'user' | 'agent'; text: string }> = [];
   private manualCheckTimer: NodeJS.Timeout | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
   private interruptChain: Promise<void> = Promise.resolve();
+  private lastInputBlockedAt = 0;
+  private turnLog: Logger;
+  private ready = false;
   private closed = false;
 
-  constructor(private readonly ws: WebSocket) {
+  constructor(
+    private readonly ws: SessionSocket,
+    private readonly deps: SessionDeps
+  ) {
+    this.log = createLogger('DemoSession', { sessionId: this.id });
+    this.turnLog = this.log;
+    this.driver = deps.driver;
+    this.trace = deps.createTrace?.(this.id) ?? NOOP_TRACE;
+    this.metrics = new TurnMetricsTracker(this.id, deps.metrics ?? metricsRegistry);
+    this.tts = deps.initialTts ?? envConfig.DEFAULT_TTS;
     this.state = createInitialSessionState(this.id, envConfig.ESPO_URL);
-    this.toolRouter = new ToolRouter(this.browser, this.state, this.queue, this.stuck, {
-      onStateChange: (s, label) => {
-        this.sendJson({
-          type: 'state.changed',
-          phase: s.phase,
-          epoch: s.epoch,
-          confirmedHash: s.confirmedHash,
-          statusLabel: label,
-        });
-      },
-      onDomSnapshot: (snapshot) => {
-        this.sendJson({ type: 'dom.snapshot', snapshot });
-      },
-      onToolEvent: (ev) => {
-        this.sendJson({ type: 'tool.event', ...ev });
-        if (ev.status !== 'running') {
-          this.pushTrace({
-            kind: ev.status === 'blocked' ? 'guard' : 'tool',
-            name: ev.tool,
-            detail: ev.note || ev.status,
-            latencyMs: ev.latencyMs,
-            ok: ev.status === 'ok',
-          });
-        }
-      },
+    this.toolRouter = new ToolRouter(this.driver, this.state, this.queue, this.stuck, {
+      onStateChange: (_s, label) => this.emitState(label),
+      onDomSnapshot: (snapshot) => this.sendJson({ type: 'dom.snapshot', snapshot }),
+      onToolEvent: (ev) => this.onToolEvent(ev),
     });
   }
 
-  private sendJson(payload: Omit<ServerEvent, 'run_id' | 'seq' | 'ts'> | Record<string, unknown>): void {
-    if (this.closed || this.ws.readyState !== 1) return;
-    const msg = {
-      ...payload,
-      run_id: this.id,
-      seq: this.seq++,
-      ts: new Date().toISOString(),
-    };
-    this.ws.send(JSON.stringify(msg));
+  // ------------------------------------------------------------------------------------------
+  // Outbound
+  // ------------------------------------------------------------------------------------------
+
+  private sendJson(payload: ServerEventPayload): void {
+    if (this.closed || this.ws.readyState !== WS_OPEN) return;
+    this.ws.send(JSON.stringify({ ...payload, run_id: this.id, seq: this.seq++, ts: new Date().toISOString() }));
   }
 
-  private sendBinary(tag: number, data: Buffer, epoch?: number): void {
-    if (this.closed || this.ws.readyState !== 1) return;
-    if (epoch !== undefined) {
-      const packet = Buffer.allocUnsafe(5 + data.length);
-      packet[0] = tag;
-      packet.writeUInt32BE(epoch >>> 0, 1);
-      data.copy(packet, 5);
-      this.ws.send(packet);
-    } else {
-      const packet = Buffer.allocUnsafe(1 + data.length);
-      packet[0] = tag;
-      data.copy(packet, 1);
-      this.ws.send(packet);
-    }
+  private emitState(statusLabel: string): void {
+    this.sendJson({
+      type: 'state.changed',
+      phase: this.state.phase,
+      epoch: this.state.epoch,
+      confirmedHash: this.state.confirmedHash,
+      awaitingSaveAnswer: Boolean(this.state.saveQuestion),
+      statusLabel,
+    });
   }
 
   private pushTrace(partial: Omit<TraceEntry, 'seq' | 'ts'>): void {
-    const entry: TraceEntry = {
-      seq: this.seq,
-      ts: new Date().toISOString(),
-      ...partial,
-    };
+    const entry: TraceEntry = { seq: this.seq, ts: new Date().toISOString(), ...partial };
     this.state.traces.push(entry);
-    if (this.state.traces.length > 60) {
-      this.state.traces.shift();
-    }
+    if (this.state.traces.length > 60) this.state.traces.shift();
     this.sendJson({ type: 'trace.entry', entry });
   }
 
-  async init(): Promise<void> {
+  private onToolEvent(ev: ToolEvent): void {
     this.sendJson({
-      type: 'state.changed',
+      type: 'tool.event',
+      callId: ev.callId,
+      tool: ev.tool,
+      args: ev.args,
+      status: ev.status,
+      latencyMs: ev.latencyMs,
+      note: ev.note,
+    });
+    if (ev.status === 'running') return;
+
+    this.metrics.addTool(ev.latencyMs ?? 0);
+    this.pushTrace({
+      kind: ev.status === 'blocked' ? 'guard' : 'tool',
+      name: ev.tool,
+      detail: ev.note || ev.resultStatus || ev.status,
+      latencyMs: ev.latencyMs,
+      ok: ev.status === 'ok',
+    });
+    this.trace.write({
+      kind: 'tool',
+      turnId: this.metrics.active?.turnId,
+      callId: ev.callId,
+      tool: ev.tool,
+      args: ev.args,
+      status: ev.status,
+      resultStatus: ev.resultStatus,
+      latencyMs: ev.latencyMs,
+      note: ev.note,
       phase: this.state.phase,
-      epoch: this.state.epoch,
-      confirmedHash: null,
-      statusLabel: 'Launching EspoCRM Browser...',
+      route: this.state.domSnapshot.route,
+      fields: this.state.domSnapshot.fields,
     });
 
-    const page = await this.browser.launch();
-    this.screencast = new ScreencastBridge(
-      page,
-      (jpegPacket) => {
-        if (!this.closed && this.ws.readyState === 1) {
-          this.ws.send(jpegPacket);
-        }
-      },
-      () => this.ws.bufferedAmount > 512_000
-    );
-    await this.screencast.start();
-
-    const snap = await this.browser.readScreenSnapshot();
-    this.state.domSnapshot = snap;
-    this.sendJson({ type: 'dom.snapshot', snapshot: snap });
-
-    await this.startVoiceEngine(this.mode);
-
-    this.sendJson({
-      type: 'session.ready',
-      mode: this.mode,
-      tts: this.ttsProvider,
-      espoUrl: envConfig.ESPO_URL,
-      liveSupported: Boolean(process.env.LIVE_ENABLED === 'true'),
-    });
-    this.sendJson({
-      type: 'state.changed',
-      phase: this.state.phase,
-      epoch: this.state.epoch,
-      confirmedHash: null,
-      statusLabel: 'Ready - Speak or type to start',
-    });
-
-    const greeting =
-      'Hi! I am Cedric, your EspoCRM walkthrough assistant. Ask me to guide you through creating a contact, or give me the contact details directly.';
-    this.transcriptLog.push({ role: 'agent', text: greeting });
-    this.state.agentSpokenSoFar = greeting;
-    this.sendJson({
-      type: 'transcript',
-      role: 'agent',
-      text: greeting,
-      final: true,
-      epoch: this.state.epoch,
-    });
-    if (this.ttsProvider === 'gemini' && this.engine.synthesizeGreeting) {
-      this.engine.synthesizeGreeting(greeting, this.state.epoch).catch(() => {});
-    } else if (this.ttsProvider === 'browser') {
-      this.sendJson({
-        type: 'voice.speak',
-        text: greeting,
-        epoch: this.state.epoch,
-        useBrowserTts: true,
-      });
+    if (ev.status === 'error') {
+      this.turnLog.warn('Tool failed', { tool: ev.tool, callId: ev.callId, resultStatus: ev.resultStatus, note: ev.note });
+      void this.captureFailureScreenshot(ev.callId, ev.tool);
     }
   }
 
-  private createEngineCallbacks() {
+  private async captureFailureScreenshot(callId: string, tool: string): Promise<void> {
+    const shot = await this.driver.captureScreenshot?.().catch(() => null);
+    if (!shot) return;
+    const file = this.trace.saveArtifact(`${callId}_${tool}.jpg`, shot);
+    if (file) this.trace.write({ kind: 'artifact', callId, tool, screenshot: file });
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // Lifecycle
+  // ------------------------------------------------------------------------------------------
+
+  async init(): Promise<void> {
+    this.emitState('Launching EspoCRM browser...');
+    this.trace.write({ kind: 'session.start', sessionId: this.id, espoUrl: envConfig.ESPO_URL });
+
+    const page = await this.driver.launch();
+    if (this.closed) return;
+    if (page) await this.attachScreencast(page);
+    this.driver.onPageReplaced?.((replacement) => {
+      void this.attachScreencast(replacement).catch((err) =>
+        this.log.error('Screencast re-attach failed', { error: (err as Error).message })
+      );
+    });
+
+    const snap = await this.driver.readScreenSnapshot();
+    this.state.domSnapshot = snap;
+    this.sendJson({ type: 'dom.snapshot', snapshot: snap });
+
+    this.engine = this.createEngine();
+    this.ready = true;
+    this.armIdleTimer();
+
+    this.sendJson({ type: 'session.ready', tts: this.tts, espoUrl: envConfig.ESPO_URL });
+    this.emitState('Ready - speak or type to start');
+
+    const greeting = this.deps.greeting === undefined ? DEFAULT_GREETING : this.deps.greeting;
+    if (greeting) this.engine.speakStandalone(greeting, this.state.epoch);
+  }
+
+  private async attachScreencast(page: Page): Promise<void> {
+    await this.screencast?.stop().catch(() => {});
+    this.screencast = new ScreencastBridge(
+      page,
+      (packet) => {
+        if (!this.closed && this.ws.readyState === WS_OPEN) this.ws.send(packet);
+      },
+      () => this.ws.bufferedAmount > SCREENCAST_BACKPRESSURE_BYTES
+    );
+    await this.screencast.start();
+  }
+
+  async destroy(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.manualCheckTimer) clearTimeout(this.manualCheckTimer);
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    await this.engine?.stop().catch(() => {});
+    await this.screencast?.stop().catch(() => {});
+    await this.driver.close().catch(() => {});
+    this.trace.write({ kind: 'session.end', sessionId: this.id });
+    await this.trace.close().catch(() => {});
+    this.log.info('Session destroyed');
+  }
+
+  private armIdleTimer(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    const ms = this.deps.idleTimeoutMs ?? envConfig.SESSION_IDLE_TIMEOUT_MS;
+    this.idleTimer = setTimeout(() => {
+      this.log.info('Closing idle session', { idleMs: ms });
+      this.sendJson({
+        type: 'error',
+        code: 'IDLE_TIMEOUT',
+        message: 'Session closed after inactivity to free the demo browser. Click Reset to start again.',
+      });
+      this.ws.close(4000, 'idle timeout');
+    }, ms);
+    this.idleTimer.unref?.();
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // Voice engine wiring
+  // ------------------------------------------------------------------------------------------
+
+  private createEngine(): VoiceEngine {
+    const args: EngineFactoryArgs = {
+      getState: () => this.state,
+      executeTool: (id, name, toolArgs) => this.toolRouter.execute(id, name, toolArgs),
+      callbacks: this.engineCallbacks(),
+      tts: this.tts,
+      logger: this.log,
+    };
+    return this.deps.createEngine ? this.deps.createEngine(args) : new HybridVoiceEngine(args);
+  }
+
+  private recordUserText(text: string): void {
+    this.transcriptLog.push({ role: 'user', text });
+    this.pushTrace({ kind: 'user', name: 'user', detail: text, ok: true });
+    this.trace.write({ kind: 'user', turnId: this.metrics.active?.turnId, text });
+    this.sendJson({ type: 'transcript', role: 'user', text, final: true, epoch: this.state.epoch });
+  }
+
+  private engineCallbacks(): VoiceEngineCallbacks {
     return {
-      onUserText: (text: string, final: boolean) => {
-        if (final) {
-          this.stuck.resetTurn();
-          this.state.userTurnSeq += 1;
-          this.state.lastUserTranscript = text;
-          this.transcriptLog.push({ role: 'user', text });
-          this.pushTrace({ kind: 'user', name: 'user', detail: text, ok: true });
-        }
-        this.sendJson({
-          type: 'transcript',
-          role: 'user',
-          text,
-          final,
-          epoch: this.state.epoch,
-        });
+      onUserTurnStart: ({ kind, transcript }, epoch) => {
+        // The single place where a user turn begins: ordered with the engine's turn queue, so a
+        // second message can never overwrite the transcript a running turn is being judged on.
+        this.stuck.resetTurn();
+        this.state.userTurnSeq += 1;
+        this.state.lastUserTranscript = transcript ?? '';
+        const turnId = `${this.id}-t${this.state.userTurnSeq}`;
+        this.turnLog = this.log.child({ turnId });
+        this.metrics.start(turnId, kind, epoch);
+        this.trace.write({ kind: 'turn.start', turnId, input: kind, epoch, phase: this.state.phase });
+        if (transcript) this.recordUserText(transcript);
+        this.emitState(kind === 'audio' ? 'Processing speech...' : 'Thinking...');
       },
-      onAgentChunk: (delta: string, epoch: number) => {
-        if (epoch !== this.state.epoch) return;
-        this.state.agentSpokenSoFar += delta;
-        this.sendJson({
-          type: 'transcript',
-          role: 'agent',
-          text: delta,
-          final: false,
-          epoch,
-        });
+      onUserTranscript: (text) => {
+        this.state.lastUserTranscript = text;
+        this.metrics.mark('sttMs');
+        this.recordUserText(text);
       },
-      onAgentText: (text: string, epoch: number, speakViaBrowser: boolean) => {
+      onAgentText: (text, epoch) => {
         if (epoch !== this.state.epoch) return;
+        this.metrics.mark('firstAgentTextMs');
         this.state.agentSpokenSoFar = text;
         this.transcriptLog.push({ role: 'agent', text });
         this.pushTrace({ kind: 'agent', name: 'cedric', detail: text, ok: true });
-        this.sendJson({
-          type: 'transcript',
-          role: 'agent',
-          text,
-          final: true,
-          epoch,
-        });
-        if (speakViaBrowser) {
+        this.trace.write({ kind: 'agent', turnId: this.metrics.active?.turnId, text });
+        this.sendJson({ type: 'transcript', role: 'agent', text, final: true, epoch });
+      },
+      onWavClip: (text, wav, epoch, clipId) => {
+        if (epoch !== this.state.epoch || this.closed || this.ws.readyState !== WS_OPEN) return;
+        this.sendJson({ type: 'voice.clip', text, epoch, clipId });
+        const packet = Buffer.allocUnsafe(WAV_HEADER_BYTES + wav.length);
+        packet[0] = BINARY_FRAME.WAV_TTS_OUT;
+        packet.writeUInt32BE(epoch >>> 0, 1);
+        packet.writeUInt32BE(clipId >>> 0, 5);
+        wav.copy(packet, WAV_HEADER_BYTES);
+        this.ws.send(packet);
+        this.metrics.mark('firstAudioSentMs');
+      },
+      onBrowserSpeak: (text, epoch, clipId) => {
+        if (epoch !== this.state.epoch) return;
+        this.sendJson({ type: 'voice.speak', text, epoch, clipId });
+        this.metrics.mark('firstAudioSentMs');
+      },
+      onModelCall: (info) => {
+        if (info.kind === 'chat') {
+          this.metrics.addModelCall(info.promptTokens, info.outputTokens);
+          if (info.ok) this.metrics.mark('firstModelMs');
+        }
+        const { kind: callKind, ...rest } = info;
+        this.trace.write({ kind: 'model', callKind, turnId: this.metrics.active?.turnId, ...rest });
+        if (!info.ok) {
+          this.turnLog.warn('Model call failed', { ...info });
+          this.pushTrace({ kind: 'model', name: `${info.kind}:${info.model}`, detail: info.error || 'failed', latencyMs: info.latencyMs, ok: false });
+        }
+      },
+      onTurnEnd: (epoch) => {
+        if (epoch !== this.state.epoch) return;
+        this.metrics.mark('endMs');
+        const turn = this.metrics.active;
+        if (turn) {
           this.sendJson({
-            type: 'voice.speak',
-            text,
-            epoch,
-            useBrowserTts: true,
+            type: 'turn.metrics',
+            turnId: turn.turnId,
+            stages: turn.stages as Record<string, number>,
+            toolCalls: turn.toolCalls,
+            modelCalls: turn.modelCalls,
           });
+          this.trace.write({ kind: 'turn.end', ...turn });
         }
-      },
-      onSpeakFallback: (text: string, epoch: number) => {
-        if (epoch !== this.state.epoch) return;
-        this.sendJson({
-          type: 'voice.speak',
-          text,
-          epoch,
-          useBrowserTts: true,
-        });
-      },
-      onAudio24k: (pcmBuffer: Buffer, epoch: number) => {
-        if (epoch !== this.state.epoch) return;
-        this.sendBinary(BINARY_FRAME.PCM_24K_OUT, pcmBuffer);
-      },
-      onWavAudio: (wavBuffer: Buffer, epoch: number) => {
-        if (epoch !== this.state.epoch) return;
-        this.sendBinary(BINARY_FRAME.WAV_TTS_OUT, wavBuffer, epoch);
-      },
-      onInterrupted: (spokenSoFar: string) => {
-        this.handleInterruptionSerialized(spokenSoFar, 'live_vad').catch((err) => {
-          logger.error('Live interrupt handler error', { error: (err as Error).message });
-        });
-      },
-      onTurnEnd: (epoch: number) => {
-        if (epoch !== this.state.epoch) return;
-        this.sendJson({
-          type: 'state.changed',
-          phase: this.state.phase,
-          epoch: this.state.epoch,
-          confirmedHash: this.state.confirmedHash,
-          statusLabel:
-            this.state.phase === 'AWAIT_CONFIRM'
-              ? 'Waiting Confirmation'
-              : this.state.phase === 'VERIFIED'
-              ? 'Contact Saved'
-              : 'Listening',
-        });
-      },
-      onFatal: (reason: string) => {
-        logger.warn('VoiceEngine fatal error; degrading to Hybrid mode', { reason });
-        if (this.mode === 'live') {
-          this.switchMode(
-            'hybrid',
-            this.ttsProvider,
-            `Live API unavailable (${reason}); switched to Hybrid Voice`
-          );
-        } else {
-          this.sendJson({ type: 'error', code: 'VOICE_FATAL', message: reason });
-        }
+        this.emitState(
+          this.state.phase === 'VERIFIED'
+            ? 'Contact Saved'
+            : this.state.saveQuestion
+              ? 'Waiting for your answer'
+              : 'Listening'
+        );
       },
     };
   }
 
-  private async startVoiceEngine(mode: VoiceMode): Promise<void> {
-    if (this.engine) {
-      await this.engine.stop();
-    }
-
-    const cb = this.createEngineCallbacks();
-    if (mode === 'live') {
-      const live = new GeminiLiveEngine(
-        (id, name, args) => this.toolRouter.execute(id, name, args),
-        cb
-      );
-      try {
-        await live.start();
-        this.engine = live;
-        this.mode = 'live';
-        return;
-      } catch (err) {
-        logger.warn('Gemini Live connect failed; falling back to HybridVoiceEngine', {
-          error: (err as Error).message,
-        });
-        this.mode = 'hybrid';
-      }
-    }
-
-    const hybrid = new HybridVoiceEngine(
-      this.mode === 'text' ? 'text' : 'hybrid',
-      this.ttsProvider,
-      () => this.state,
-      (id, name, args) => this.toolRouter.execute(id, name, args),
-      cb
-    );
-    hybrid.seedTranscript(this.transcriptLog);
-    await hybrid.start();
-    this.engine = hybrid;
-  }
-
-  private async switchMode(mode?: VoiceMode, tts?: TtsProvider, reason?: string): Promise<void> {
-    if (tts) {
-      this.ttsProvider = tts;
-      this.engine?.setTtsProvider(tts);
-    }
-    if (mode && mode !== this.mode) {
-      this.mode = mode;
-      await this.startVoiceEngine(mode);
-    }
-    this.sendJson({
-      type: 'mode.changed',
-      mode: this.mode,
-      tts: this.ttsProvider,
-      reason,
-    });
-  }
+  // ------------------------------------------------------------------------------------------
+  // Interruptions
+  // ------------------------------------------------------------------------------------------
 
   private handleInterruptionSerialized(spokenSoFar?: string, source = 'client'): Promise<void> {
     this.interruptChain = this.interruptChain
       .then(() => this.handleInterruption(spokenSoFar, source))
-      .catch((err) => {
-        logger.error('Interrupt chain failure recovered', { error: (err as Error).message });
-      });
+      .catch((err) => this.log.error('Interrupt handling failed', { error: (err as Error).message }));
     return this.interruptChain;
   }
 
-  private async handleInterruption(spokenSoFar?: string, source = 'client'): Promise<void> {
-    const droppedActions = this.queue.interrupt();
+  private async handleInterruption(spokenSoFar: string | undefined, source: string): Promise<void> {
+    // Was the agent still working on its turn? If it had finished and only audio playback was
+    // cut, the save question it asked remains valid (the values are still hash-bound).
+    const agentWasWorking = Boolean(this.engine?.isTurnActive());
+
+    const droppedQueued = this.queue.interrupt();
     const newEpoch = this.queue.getEpoch();
     this.state.epoch = newEpoch;
+    const droppedPlanned = this.engine?.cancelOutput(newEpoch) ?? [];
+    const droppedActions = [...droppedQueued, ...droppedPlanned];
     this.state.droppedActions = droppedActions;
+    this.metrics.markInterrupted();
+
+    const savedQuestion = this.state.saveQuestion;
     invalidateConfirmation(this.state, 'INTERRUPTED');
-    this.engine?.cancelOutput(newEpoch);
+    if (!agentWasWorking && savedQuestion) this.state.saveQuestion = savedQuestion;
 
-    const heard = spokenSoFar?.trim() || this.state.agentSpokenSoFar;
-    this.sendJson({
-      type: 'voice.interrupted',
-      epoch: newEpoch,
-      droppedActions,
-      spokenSoFar: heard,
-    });
-
+    const heard = spokenSoFar?.trim() ?? '';
+    this.sendJson({ type: 'voice.interrupted', epoch: newEpoch, droppedActions, spokenSoFar: heard });
     this.pushTrace({
       kind: 'interrupt',
       name: `barge_in(${source})`,
-      detail: droppedActions.length
-        ? `Cancelled queued: ${droppedActions.join(', ')}`
-        : 'Interrupted mid-turn',
+      detail: droppedActions.length ? `Cancelled: ${droppedActions.join(', ')}` : 'Interrupted',
       ok: true,
     });
+    this.trace.write({ kind: 'interrupt', source, epoch: newEpoch, droppedActions, heard, agentWasWorking });
 
-    // Wait for any atomic Playwright typing/click currently mid-flight to settle before reading DOM
+    // Let an atomic browser step that was mid-flight finish, then re-read the real screen.
     await this.queue.whenIdle();
-    const freshDom = await this.browser.readScreenSnapshot().catch(() => this.state.domSnapshot);
+    const freshDom = await this.driver.readScreenSnapshot().catch(() => this.state.domSnapshot);
     this.state.domSnapshot = freshDom;
     this.sendJson({ type: 'dom.snapshot', snapshot: freshDom });
 
-    const note = buildInterruptContextNote({
-      state: this.state,
-      spokenSoFar: heard,
-      droppedActions,
-    });
-    this.engine?.injectContext(note);
-
-    this.sendJson({
-      type: 'state.changed',
-      phase: this.state.phase,
-      epoch: this.state.epoch,
-      confirmedHash: null,
-      statusLabel: 'Interrupted - Listening',
-    });
+    if (agentWasWorking || droppedActions.length > 0) {
+      this.engine?.injectContext(buildInterruptContextNote({ state: this.state, spokenSoFar: heard, droppedActions }));
+    }
+    this.emitState('Interrupted - listening');
   }
+
+  // ------------------------------------------------------------------------------------------
+  // Inbound
+  // ------------------------------------------------------------------------------------------
 
   async handleRawMessage(raw: Buffer | string, isBinary: boolean): Promise<void> {
     if (this.closed) return;
+    this.armIdleTimer();
 
     if (isBinary) {
-      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-      if (buf.length > 1 && buf[0] === BINARY_FRAME.PCM_16K_IN) {
-        this.engine?.sendAudio(buf.subarray(1));
+      this.sendJson({ type: 'error', code: 'BAD_EVENT', message: 'Binary client frames are not supported.' });
+      return;
+    }
+
+    const parsed = parseClientEvent(raw.toString());
+    if (!parsed.ok) {
+      this.log.warn('Rejected client event', { error: parsed.error });
+      this.sendJson({ type: 'error', code: 'BAD_EVENT', message: parsed.error });
+      return;
+    }
+    const ev = parsed.event;
+
+    if (!this.ready || !this.engine) {
+      if (ev.type !== 'interrupt' && ev.type !== 'playback_started') {
+        this.sendJson({ type: 'error', code: 'NOT_READY', message: 'The browser session is still starting.' });
       }
       return;
     }
 
-    let ev: ClientEvent;
-    try {
-      ev = JSON.parse(raw.toString()) as ClientEvent;
-    } catch {
-      return;
-    }
+    await this.dispatch(ev, this.engine);
+  }
 
+  private async dispatch(ev: ClientEvent, engine: VoiceEngine): Promise<void> {
     switch (ev.type) {
-      case 'interrupt': {
-        await this.handleInterruptionSerialized(ev.spokenSoFar, ev.reason || 'vad');
-        break;
-      }
+      case 'interrupt':
+        await this.handleInterruptionSerialized(ev.spokenSoFar, ev.reason || 'client');
+        return;
 
-      case 'text': {
-        const text = (ev.text || '').trim();
-        if (!text) return;
-        if (this.queue.isBusy() || this.engine?.isTurnActive()) {
-          await this.handleInterruptionSerialized(undefined, 'text_barge_in');
-        }
-        this.stuck.resetTurn();
-        this.state.userTurnSeq += 1;
-        this.state.lastUserTranscript = text;
-        this.transcriptLog.push({ role: 'user', text });
-        this.pushTrace({ kind: 'user', name: 'user', detail: text, ok: true });
-        this.sendJson({
-          type: 'transcript',
-          role: 'user',
-          text,
-          final: true,
-          epoch: this.state.epoch,
-        });
-        this.sendJson({
-          type: 'state.changed',
-          phase: this.state.phase,
-          epoch: this.state.epoch,
-          confirmedHash: this.state.confirmedHash,
-          statusLabel: 'Thinking & Acting...',
-        });
-        await this.engine.sendText(text, this.state.epoch);
-        break;
-      }
+      case 'text':
+        await this.submitUserTurn(engine, () => engine.submitText(ev.text, this.state.epoch), 'text');
+        return;
 
       case 'audio_utterance': {
-        const wav = Buffer.from(ev.dataBase64 || '', 'base64');
-        if (wav.length < 100) return;
-        if (this.queue.isBusy() || this.engine?.isTurnActive()) {
-          await this.handleInterruptionSerialized(undefined, 'audio_barge_in');
-        }
-        this.stuck.resetTurn();
-        this.state.userTurnSeq += 1;
-        this.sendJson({
-          type: 'state.changed',
-          phase: this.state.phase,
-          epoch: this.state.epoch,
-          confirmedHash: this.state.confirmedHash,
-          statusLabel: 'Processing Speech...',
-        });
-        await this.engine.sendAudioUtterance(wav, ev.mimeType || 'audio/wav', this.state.epoch);
-        break;
+        const wav = Buffer.from(ev.dataBase64, 'base64');
+        await this.submitUserTurn(engine, () => engine.submitAudio(wav, ev.mimeType, this.state.epoch), 'audio');
+        return;
       }
 
-      case 'set_mode': {
-        await this.switchMode(ev.mode, ev.tts);
-        break;
-      }
+      case 'set_tts':
+        this.tts = ev.tts;
+        engine.setTtsProvider(ev.tts);
+        this.sendJson({ type: 'tts.changed', tts: ev.tts });
+        return;
 
-      case 'reset': {
+      case 'reset':
         await this.handleInterruptionSerialized(undefined, 'reset');
         this.stuck.resetTurn();
         await this.toolRouter.execute(`reset_${this.state.epoch}`, 'reset_workflow', {});
         this.transcriptLog = [];
-        break;
-      }
+        engine.seedTranscript([]);
+        return;
 
-      case 'mouse': {
-        if (!this.screencast || this.queue.isBusy()) return;
-        await this.screencast.dispatchMouse(ev.action, ev.x, ev.y, ev.button);
-        if (ev.action === 'click' || ev.action === 'up') {
-          this.scheduleManualDomSync();
-        }
-        break;
-      }
+      case 'mouse':
+        await this.manualInput(
+          (sink) => sink.dispatchMouse(ev.action, ev.x, ev.y, ev.button),
+          ev.action === 'click' || ev.action === 'up'
+        );
+        return;
 
-      case 'wheel': {
-        if (!this.screencast || this.queue.isBusy()) return;
-        await this.screencast.dispatchWheel(ev.deltaX, ev.deltaY);
-        break;
-      }
+      case 'wheel':
+        await this.manualInput((sink) => sink.dispatchWheel(ev.deltaX, ev.deltaY), false);
+        return;
 
-      case 'key': {
-        if (!this.screencast || this.queue.isBusy()) return;
-        await this.screencast.dispatchKey(ev.action, ev.key, ev.text);
-        if (ev.action === 'up') {
-          this.scheduleManualDomSync();
-        }
-        break;
-      }
+      case 'key':
+        await this.manualInput((sink) => sink.dispatchKey(ev.action, ev.key, ev.text), ev.action === 'up');
+        return;
+
+      case 'playback_started':
+        this.metrics.mark('playbackStartMs', ev.epoch);
+        return;
     }
+  }
+
+  private async submitUserTurn(engine: VoiceEngine, submit: () => Promise<void>, kind: string): Promise<void> {
+    // Only a live turn needs interrupting; a turn that was already cancelled is just draining its
+    // last in-flight browser step, which the new turn will queue behind anyway.
+    if (engine.isTurnActive()) {
+      await this.handleInterruptionSerialized(undefined, `${kind}_barge_in`);
+    } else {
+      await this.interruptChain;
+    }
+    await submit();
+  }
+
+  /**
+   * Manual canvas input goes through the same single-writer queue as the agent, but only when the
+   * agent is not acting; otherwise the user is told their input was paused.
+   */
+  private async manualInput(dispatch: (sink: ManualInputSink) => Promise<void>, syncAfter: boolean): Promise<void> {
+    const sink: ManualInputSink | null = this.screencast ?? this.deps.inputSink ?? null;
+    if (!sink) return;
+    const res = await this.queue.runIfIdle(() => dispatch(sink)).catch((err) => {
+      this.log.warn('Manual input dispatch failed', { error: (err as Error).message });
+      return { ran: true as const, value: undefined };
+    });
+    if (!res.ran) {
+      const now = Date.now();
+      if (now - this.lastInputBlockedAt > INPUT_BLOCKED_NOTICE_MS) {
+        this.lastInputBlockedAt = now;
+        this.sendJson({ type: 'input.blocked', reason: 'Cedric is operating the browser right now; your input was not applied.' });
+      }
+      return;
+    }
+    if (syncAfter) this.scheduleManualDomSync();
   }
 
   private scheduleManualDomSync(): void {
@@ -501,29 +534,25 @@ export class DemoSession {
     this.manualCheckTimer = setTimeout(async () => {
       if (this.closed || this.queue.isBusy()) return;
       await this.queue.whenIdle();
-      const beforeJson = JSON.stringify(this.state.domSnapshot.fields) + this.state.domSnapshot.route;
-      const fresh = await this.browser.readScreenSnapshot().catch(() => null);
-      if (!fresh) return;
-      const afterJson = JSON.stringify(fresh.fields) + fresh.route;
-      if (beforeJson !== afterJson) {
-        invalidateConfirmation(this.state);
-        this.state.lastMutationTurnSeq = this.state.userTurnSeq;
-        this.state.domSnapshot = fresh;
-        this.sendJson({ type: 'dom.snapshot', snapshot: fresh });
-        this.engine?.injectContext(
-          `[USER MANUALLY CHANGED SCREEN] Route=${fresh.route}, Fields=${JSON.stringify(fresh.fields)}`
-        );
-      }
-    }, 350);
+      const before = JSON.stringify(this.state.domSnapshot.fields) + this.state.domSnapshot.route;
+      const fresh = await this.driver.readScreenSnapshot().catch(() => null);
+      if (!fresh || this.closed) return;
+      if (before === JSON.stringify(fresh.fields) + fresh.route) return;
+
+      invalidateConfirmation(this.state);
+      this.state.lastMutationTurnSeq = this.state.userTurnSeq;
+      this.state.domSnapshot = fresh;
+      this.sendJson({ type: 'dom.snapshot', snapshot: fresh });
+      this.trace.write({ kind: 'manual_edit', route: fresh.route, fields: fresh.fields });
+      this.engine?.injectContext(
+        `[USER CHANGED THE SCREEN DIRECTLY] route=${fresh.route} fields=${JSON.stringify(fresh.fields)}. Any pending save question was cancelled.`
+      );
+      this.emitState('Screen changed by you');
+    }, this.deps.manualSyncDelayMs ?? 350);
   }
 
-  async destroy(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    if (this.manualCheckTimer) clearTimeout(this.manualCheckTimer);
-    await this.engine?.stop().catch(() => {});
-    await this.screencast?.stop().catch(() => {});
-    await this.browser.close().catch(() => {});
-    logger.info('DemoSession destroyed', { sessionId: this.id });
+  /** Test hook. */
+  getStateForTest(): SessionState {
+    return this.state;
   }
 }

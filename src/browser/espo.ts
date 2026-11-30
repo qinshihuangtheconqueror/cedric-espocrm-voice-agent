@@ -1,198 +1,309 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import {
+  chromium,
+  type Browser,
+  type BrowserContext,
+  type Page,
+  type Response,
+} from 'playwright';
 import { envConfig } from '../common/config.js';
-import { createLogger } from '../common/logger.js';
+import { createLogger, type Logger } from '../common/logger.js';
 import {
   createEmptyFields,
   type ContactFieldName,
+  type ContactFingerprint,
   type EspoRoute,
   type ScreenSnapshot,
 } from '../core/state.js';
 import type {
   FillFieldOutcome,
+  FoundContact,
   IBrowserDriver,
   OpenRecordOutcome,
+  ReadyState,
   SaveOutcome,
 } from '../core/tools.js';
 import { OVERLAY_INIT_SCRIPT } from './overlay.js';
-import { ESPO_SELECTORS, FIELD_CONTAINER_SELECTORS, FIELD_SELECTORS } from './selectors.js';
+import {
+  ESPO_SELECTORS,
+  FIELD_CONTAINER_SELECTORS,
+  FIELD_SELECTORS,
+  SALUTATION_OPTIONS,
+  VALIDATION_SELECTOR,
+} from './selectors.js';
 
-const logger = createLogger('EspoBrowserDriver');
+const baseLogger = createLogger('EspoBrowserDriver');
+
+/** Deliberate pause after moving the on-screen pointer, so a human watching can follow the agent. */
+const UI_PACING_MS = 200;
+const NAV_TIMEOUT_MS = 40_000;
+const ELEMENT_TIMEOUT_MS = 15_000;
+const SAVE_RESPONSE_TIMEOUT_MS = 12_000;
+const VIEW_TRANSITION_TIMEOUT_MS = 8_000;
+const SEARCH_RESPONSE_TIMEOUT_MS = 10_000;
+
+// ---------------------------------------------------------------------------------------------
+// Shared Chromium process: one browser per server, one isolated BrowserContext per session.
+// ---------------------------------------------------------------------------------------------
+
+let sharedBrowser: Promise<Browser> | null = null;
 
 function resolveChromiumExecutable(): string | undefined {
   const defaultPath = chromium.executablePath();
-  if (defaultPath && fs.existsSync(defaultPath)) {
-    return defaultPath;
-  }
+  if (defaultPath && fs.existsSync(defaultPath)) return defaultPath;
 
+  // Windows: fall back to any Playwright-managed Chromium build that is installed.
   const localAppData = process.env.LOCALAPPDATA;
   if (!localAppData) return undefined;
   const msPlaywright = path.join(localAppData, 'ms-playwright');
   if (!fs.existsSync(msPlaywright)) return undefined;
-
   const dirs = fs
     .readdirSync(msPlaywright)
     .filter((d) => d.startsWith('chromium-'))
-    .sort(); // Prefer chromium-1217 first (verified fast on Windows/EspoCRM)
-
+    .sort()
+    .reverse();
   for (const dir of dirs) {
-    const candidates = [
+    for (const exe of [
       path.join(msPlaywright, dir, 'chrome-win64', 'chrome.exe'),
       path.join(msPlaywright, dir, 'chrome-win', 'chrome.exe'),
-    ];
-    for (const exe of candidates) {
+    ]) {
       if (fs.existsSync(exe)) return exe;
     }
   }
   return undefined;
 }
 
-function classifyRoute(url: string, hasLoginBtn: boolean): EspoRoute {
+function chromiumArgs(): string[] {
+  const args: string[] = [];
+  if (envConfig.INSECURE_TLS) args.push('--ignore-certificate-errors');
+  if (envConfig.CHROMIUM_NO_SANDBOX) args.push('--no-sandbox');
+  return args;
+}
+
+export function getSharedBrowser(): Promise<Browser> {
+  if (!sharedBrowser) {
+    const executablePath = resolveChromiumExecutable();
+    baseLogger.info('Launching shared Chromium', {
+      headless: envConfig.HEADLESS,
+      insecureTls: envConfig.INSECURE_TLS,
+      noSandbox: envConfig.CHROMIUM_NO_SANDBOX,
+    });
+    const launching = chromium
+      .launch({
+        headless: envConfig.HEADLESS,
+        ...(executablePath ? { executablePath } : {}),
+        args: chromiumArgs(),
+      })
+      .then((browser) => {
+        browser.on('disconnected', () => {
+          if (sharedBrowser === launching) sharedBrowser = null;
+        });
+        return browser;
+      })
+      .catch((err) => {
+        sharedBrowser = null;
+        throw err;
+      });
+    sharedBrowser = launching;
+  }
+  return sharedBrowser;
+}
+
+export async function closeSharedBrowser(): Promise<void> {
+  const pending = sharedBrowser;
+  sharedBrowser = null;
+  if (!pending) return;
+  const browser = await pending.catch(() => null);
+  await browser?.close().catch(() => {});
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+export function classifyRoute(url: string, hasLoginBtn: boolean): EspoRoute {
   if (hasLoginBtn) return 'login';
   const hashIdx = url.indexOf('#');
   const hash = hashIdx >= 0 ? url.slice(hashIdx + 1) : '';
   if (!hash) return 'dashboard';
   if (hash.startsWith('Contact/create')) return 'contact_create';
   if (/^Contact\/view\/[a-zA-Z0-9]+/.test(hash)) return 'contact_view';
-  if (hash === 'Contact' || hash.startsWith('Contact?')) return 'contact_list';
-  if (hash.startsWith('Opportunity/create')) return 'opportunity_create';
-  if (hash === 'Opportunity' || hash.startsWith('Opportunity?')) return 'opportunity_list';
+  if (hash === 'Contact' || hash.startsWith('Contact?') || hash.startsWith('Contact/list')) return 'contact_list';
   return 'other';
 }
 
-function normalizeSalutation(raw: string): string {
+export function normalizeSalutation(raw: string): string | null {
   const cleaned = raw.trim().toLowerCase().replace(/\.$/, '');
-  if (cleaned === 'mr' || cleaned === 'mister') return 'Mr.';
-  if (cleaned === 'ms' || cleaned === 'miss') return 'Ms.';
-  if (cleaned === 'mrs') return 'Mrs.';
-  if (cleaned === 'dr' || cleaned === 'doctor') return 'Dr.';
-  return raw.trim();
+  const map: Record<string, string> = {
+    mr: 'Mr.',
+    mister: 'Mr.',
+    ms: 'Ms.',
+    miss: 'Ms.',
+    mrs: 'Mrs.',
+    missus: 'Mrs.',
+    dr: 'Dr.',
+    doctor: 'Dr.',
+  };
+  return map[cleaned] ?? null;
 }
 
-function valuesMatch(field: ContactFieldName, expected: string, actual: string): boolean {
+export function valuesMatch(field: ContactFieldName, expected: string, actual: string): boolean {
   const exp = expected.trim();
   const act = actual.trim();
   if (exp === act) return true;
   if (field === 'email') return exp.toLowerCase() === act.toLowerCase();
   if (field === 'phone') {
     const expDigits = exp.replace(/\D/g, '');
-    const actDigits = act.replace(/\D/g, '');
-    return expDigits.length > 0 && expDigits === actDigits;
+    return expDigits.length > 0 && expDigits === act.replace(/\D/g, '');
   }
   return false;
 }
 
+function isContactApi(resp: Response, method: 'GET' | 'POST'): boolean {
+  if (resp.request().method() !== method) return false;
+  try {
+    return /\/api\/v1\/Contact\/?$/.test(new URL(resp.url()).pathname);
+  } catch {
+    return false;
+  }
+}
+
+interface ContactApiRecord {
+  id?: string;
+  name?: string;
+  emailAddress?: string | null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Driver
+// ---------------------------------------------------------------------------------------------
+
 export class EspoBrowserDriver implements IBrowserDriver {
-  private browser: Browser | null = null;
   private context: BrowserContext | null = null;
   private page: Page | null = null;
+  private crashed = false;
+  private pageListener: ((page: Page) => void) | null = null;
+  private readonly log: Logger;
+
+  constructor(log: Logger = baseLogger) {
+    this.log = log;
+  }
+
+  /** Called with the new Page whenever the driver had to replace a crashed/closed page. */
+  onPageReplaced(listener: (page: Page) => void): void {
+    this.pageListener = listener;
+  }
 
   async launch(): Promise<Page> {
-    if (this.page) return this.page;
-    const executablePath = resolveChromiumExecutable();
-    logger.info('Launching Playwright Chromium', {
-      headless: envConfig.HEADLESS,
-      executablePath: executablePath || 'default',
-    });
-
-    this.browser = await chromium.launch({
-      headless: envConfig.HEADLESS,
-      ...(executablePath ? { executablePath } : {}),
-      args: ['--ignore-certificate-errors', '--no-sandbox'],
-    });
-
-    this.context = await this.browser.newContext({
+    if (this.page && !this.page.isClosed()) return this.page;
+    const browser = await getSharedBrowser();
+    this.context = await browser.newContext({
       viewport: { width: 1280, height: 720 },
-      ignoreHTTPSErrors: true,
+      ignoreHTTPSErrors: envConfig.INSECURE_TLS,
     });
-
     await this.context.addInitScript(OVERLAY_INIT_SCRIPT);
-    this.page = await this.context.newPage();
+    return this.openMainPage();
+  }
+
+  private async openMainPage(): Promise<Page> {
+    if (!this.context) throw new Error('Browser context not created');
+    const page = await this.context.newPage();
+    this.crashed = false;
+    page.on('crash', () => {
+      this.crashed = true;
+      this.log.error('Main page crashed');
+    });
+    this.page = page;
 
     try {
-      await this.page.goto(envConfig.ESPO_URL, {
-        waitUntil: 'domcontentloaded',
-        timeout: 40000,
-      });
+      await page.goto(envConfig.ESPO_URL, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
     } catch {
-      logger.warn('Initial EspoCRM navigation timed out; retrying once');
-      await this.page.goto(envConfig.ESPO_URL, {
-        waitUntil: 'domcontentloaded',
-        timeout: 40000,
-      });
+      this.log.warn('Initial EspoCRM navigation timed out; retrying once');
+      await page.goto(envConfig.ESPO_URL, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
     }
+    await this.loginOn(page);
+    return page;
+  }
 
-    await this.ensureLoggedIn();
+  private getPage(): Page {
+    if (!this.page || this.page.isClosed()) throw new Error('Browser page is not available');
     return this.page;
   }
 
-  getPage(): Page {
-    if (!this.page) {
-      throw new Error('Browser not launched yet');
+  async ensureReady(): Promise<ReadyState> {
+    const contextAlive = this.context && this.context.browser()?.isConnected();
+    if (!contextAlive) {
+      this.log.warn('Browser context lost; relaunching');
+      this.page = null;
+      this.context = null;
+      const page = await this.launch();
+      this.pageListener?.(page);
+      return 'relaunched';
     }
-    return this.page;
+    if (!this.page || this.page.isClosed() || this.crashed) {
+      this.log.warn('Main page unavailable; opening a new one', { crashed: this.crashed });
+      await this.page?.close().catch(() => {});
+      const page = await this.openMainPage();
+      this.pageListener?.(page);
+      return 'relaunched';
+    }
+    const page = this.page;
+    if (await page.locator(ESPO_SELECTORS.loginButton).isVisible().catch(() => false)) {
+      this.log.warn('EspoCRM session expired; logging in again');
+      await this.loginOn(page);
+      return 'relogged_in';
+    }
+    return 'ok';
   }
 
-  private async ensureOverlayInstalled(): Promise<void> {
-    const page = this.getPage();
-    await page
-      .evaluate((script) => {
-        if (!(window as any).__cedricOverlayInstalled) {
-          // eslint-disable-next-line no-eval
-          eval(script);
-        }
-      }, OVERLAY_INIT_SCRIPT)
-      .catch(() => {});
+  async captureScreenshot(): Promise<Buffer | null> {
+    if (!this.page || this.page.isClosed()) return null;
+    return this.page.screenshot({ type: 'jpeg', quality: 70, timeout: 5000 }).catch(() => null);
   }
 
   private async showSpotlight(selector: string, label: string, ripple = false): Promise<void> {
     const page = this.getPage();
-    await this.ensureOverlayInstalled();
+    // The overlay is installed on every document by the context init script.
     await page
       .evaluate(
         ({ sel, lbl, rip }) => {
-          (window as any).__cedricOverlay?.highlight(sel, lbl, rip);
+          const w = window as unknown as {
+            __cedricOverlay?: { highlight(s: string, l: string, r: boolean): boolean };
+          };
+          w.__cedricOverlay?.highlight(sel, lbl, rip);
         },
         { sel: selector, lbl: label, rip: ripple }
       )
       .catch(() => {});
-    await page.waitForTimeout(200);
+    await page.waitForTimeout(UI_PACING_MS);
   }
 
-  private async dismissDiscardPromptIfOpen(): Promise<void> {
-    const page = this.getPage();
-    const confirmBtn = page.locator(
-      '.modal-dialog button[data-name="confirm"], .modal-dialog button.btn-danger'
-    );
-    if (await confirmBtn.first().isVisible({ timeout: 500 }).catch(() => false)) {
-      await confirmBtn.first().click().catch(() => {});
-      await page.waitForTimeout(200);
+  private async dismissDiscardPromptIfOpen(page: Page): Promise<void> {
+    const confirmBtn = page.locator(ESPO_SELECTORS.discardConfirmBtn).first();
+    if (await confirmBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+      await confirmBtn.click().catch(() => {});
+      await confirmBtn.waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
     }
   }
 
-  private async navigateHash(hash: string): Promise<void> {
-    const page = this.getPage();
+  private async navigateHash(page: Page, hash: string): Promise<void> {
     await page.evaluate((h) => {
       window.location.hash = h;
     }, hash);
   }
 
-  async ensureLoggedIn(): Promise<void> {
-    const page = this.getPage();
+  private async loginOn(page: Page): Promise<void> {
     const loginLoc = page.locator(ESPO_SELECTORS.loginButton);
     const navContactsLoc = page.locator(ESPO_SELECTORS.navContacts);
-
-    // EspoCRM renders its login form via Backbone/RequireJS after domcontentloaded
-    await loginLoc.or(navContactsLoc).first().waitFor({ state: 'visible', timeout: 25000 });
-
+    // EspoCRM renders the login form client-side after domcontentloaded.
+    await loginLoc.or(navContactsLoc).first().waitFor({ state: 'visible', timeout: 25_000 });
     if (await loginLoc.isVisible().catch(() => false)) {
-      logger.info('EspoCRM login screen detected; clicking Login button');
-      await this.showSpotlight(ESPO_SELECTORS.loginButton, 'Logging into EspoCRM', true);
+      this.log.info('EspoCRM login screen detected; signing in with the demo account');
+      if (page === this.page) await this.showSpotlight(ESPO_SELECTORS.loginButton, 'Logging into EspoCRM', true);
       await loginLoc.click();
     }
-
-    await navContactsLoc.waitFor({ state: 'visible', timeout: 25000 });
+    await navContactsLoc.waitFor({ state: 'visible', timeout: 25_000 });
   }
 
   async readScreenSnapshot(): Promise<ScreenSnapshot> {
@@ -218,71 +329,67 @@ export class EspoBrowserDriver implements IBrowserDriver {
         .isVisible()
         .catch(() => false);
 
+      // NOTE: page.evaluate callbacks must not declare named helper functions. Dev builds (tsx /
+      // esbuild keepNames) wrap them in a `__name()` helper that does not exist in the page.
       if (route === 'contact_create') {
-        const extracted = await page.evaluate(() => {
-          const val = (sel: string) => {
-            const el = document.querySelector(sel) as HTMLInputElement | HTMLTextAreaElement | null;
-            return el ? el.value || '' : '';
-          };
-          const salEl = document.querySelector('.cell[data-name="name"] .selectize-input .item');
-          const accountTags = Array.from(
-            document.querySelectorAll('.cell[data-name="accounts"] .link-multiple-item')
-          ).map((el) => (el.textContent || '').replace(/×/g, '').trim());
-          const accountInputVal = val(
-            '.cell[data-name="accounts"] input.main-element.form-control[placeholder="Select"]'
-          );
+        const extracted = await page.evaluate(
+          ({ inputs, salutationItem, accountTag, validationText }) => ({
+            values: Object.fromEntries(
+              Object.entries(inputs).map(([key, s]) => [
+                key,
+                (document.querySelector(s) as HTMLInputElement | HTMLTextAreaElement | null)?.value ?? '',
+              ])
+            ),
+            salutation: (document.querySelector(salutationItem)?.textContent || '').trim(),
+            accountTags: Array.from(document.querySelectorAll(accountTag)).map((el) =>
+              (el.textContent || '').replace(/×/g, '').trim()
+            ),
+            errors: Array.from(document.querySelectorAll(validationText))
+              .map((e) => (e.textContent || '').trim())
+              .filter(Boolean),
+          }),
+          {
+            inputs: {
+              firstName: FIELD_SELECTORS.firstName,
+              lastName: FIELD_SELECTORS.lastName,
+              email: FIELD_SELECTORS.email,
+              phone: FIELD_SELECTORS.phone,
+              account: FIELD_SELECTORS.account,
+              description: FIELD_SELECTORS.description,
+              addressStreet: FIELD_SELECTORS.addressStreet,
+              addressCity: FIELD_SELECTORS.addressCity,
+              addressCountry: FIELD_SELECTORS.addressCountry,
+            },
+            salutationItem: ESPO_SELECTORS.salutationItem,
+            accountTag: ESPO_SELECTORS.accountTag,
+            validationText: ESPO_SELECTORS.validationText,
+          }
+        );
 
-          const errors = Array.from(
-            document.querySelectorAll('.has-error .help-block, .popover-content, .alert-danger')
-          )
-            .map((e) => (e.textContent || '').trim())
-            .filter(Boolean);
-
-          return {
-            salutation: salEl ? (salEl.textContent || '').trim() : '',
-            firstName: val('input[data-name="firstName"]'),
-            lastName: val('input[data-name="lastName"]'),
-            email: val('.cell[data-name="emailAddress"] input[type="email"].form-control.email-address'),
-            phone: val('.cell[data-name="phoneNumber"] input.form-control.phone-number'),
-            account: accountTags.length > 0 ? accountTags.join(', ') : accountInputVal,
-            description: val('textarea[data-name="description"]'),
-            addressStreet: val('textarea[data-name="addressStreet"]'),
-            addressCity: val('input[data-name="addressCity"]'),
-            addressCountry: val('input[data-name="addressCountry"]'),
-            errors,
-          };
-        });
-
+        Object.assign(fields, extracted.values);
         fields.salutation = extracted.salutation;
-        fields.firstName = extracted.firstName;
-        fields.lastName = extracted.lastName;
-        fields.email = extracted.email;
-        fields.phone = extracted.phone;
-        fields.account = extracted.account;
-        fields.description = extracted.description;
-        fields.addressStreet = extracted.addressStreet;
-        fields.addressCity = extracted.addressCity;
-        fields.addressCountry = extracted.addressCountry;
+        if (extracted.accountTags.length > 0) fields.account = extracted.accountTags.join(', ');
         validationErrors.push(...extracted.errors);
-
-        if (!fields.lastName.trim()) {
-          requiredMissing.push('lastName');
-        }
+        if (!fields.lastName.trim()) requiredMissing.push('lastName');
       } else if (route === 'contact_view') {
         const match = /#Contact\/view\/([a-zA-Z0-9]+)/.exec(url);
-        const recordId = match ? match[1] : '';
-        const detail = await page.evaluate(() => {
-          const text = (sel: string) =>
-            (document.querySelector(sel)?.textContent || '').replace(/\s+/g, ' ').trim();
-          return {
-            name: text('.page-header h3.header-title .header-breadcrumbs .breadcrumb-item .title'),
-            email: text('.cell[data-name="emailAddress"] .field'),
-            phone: text('.cell[data-name="phoneNumber"] .field'),
-            account: text('.cell[data-name="accounts"] .field'),
-          };
-        });
+        const detail = await page.evaluate(
+          (selectors) =>
+            Object.fromEntries(
+              Object.entries(selectors).map(([key, s]) => [
+                key,
+                (document.querySelector(s)?.textContent || '').replace(/\s+/g, ' ').trim(),
+              ])
+            ) as Record<'name' | 'email' | 'phone' | 'account', string>,
+          {
+            name: ESPO_SELECTORS.detailHeaderTitle,
+            email: '.cell[data-name="emailAddress"] .field',
+            phone: '.cell[data-name="phoneNumber"] .field',
+            account: '.cell[data-name="accounts"] .field',
+          }
+        );
         savedRecord = {
-          id: recordId,
+          id: match ? match[1] : '',
           name: detail.name,
           email: detail.email || undefined,
           phone: detail.phone || undefined,
@@ -291,7 +398,7 @@ export class EspoBrowserDriver implements IBrowserDriver {
         };
       }
     } catch (err) {
-      logger.warn('Snapshot partial read error', { error: (err as Error).message });
+      this.log.warn('Snapshot partial read error', { error: (err as Error).message });
     }
 
     return {
@@ -308,34 +415,26 @@ export class EspoBrowserDriver implements IBrowserDriver {
   }
 
   async openContactsList(): Promise<ScreenSnapshot> {
-    await this.ensureLoggedIn();
     const page = this.getPage();
-
     const navLink = page.locator(ESPO_SELECTORS.navContacts);
-    const isNavVisible = await navLink.isVisible().catch(() => false);
-    if (!isNavVisible) {
+    if (!(await navLink.isVisible().catch(() => false))) {
       const toggle = page.locator(ESPO_SELECTORS.navToggle);
-      if (await toggle.isVisible().catch(() => false)) {
-        await toggle.click();
-      }
+      if (await toggle.isVisible().catch(() => false)) await toggle.click();
     }
 
     if (await navLink.isVisible().catch(() => false)) {
       await this.showSpotlight(ESPO_SELECTORS.navContacts, 'Open Contacts', true);
       await navLink.click();
     } else {
-      await this.navigateHash('Contact');
+      await this.navigateHash(page, 'Contact');
     }
 
-    await this.dismissDiscardPromptIfOpen();
-    await page
-      .locator(ESPO_SELECTORS.createContactBtn)
-      .waitFor({ state: 'visible', timeout: 15000 });
+    await this.dismissDiscardPromptIfOpen(page);
+    await page.locator(ESPO_SELECTORS.createContactBtn).waitFor({ state: 'visible', timeout: ELEMENT_TIMEOUT_MS });
     return this.readScreenSnapshot();
   }
 
   async openCreateContactForm(): Promise<ScreenSnapshot> {
-    await this.ensureLoggedIn();
     const page = this.getPage();
     const current = await this.readScreenSnapshot();
     if (current.route === 'contact_create') {
@@ -344,56 +443,53 @@ export class EspoBrowserDriver implements IBrowserDriver {
     }
 
     const createBtn = page.locator(ESPO_SELECTORS.createContactBtn);
-    if (!(await createBtn.isVisible().catch(() => false))) {
-      await this.openContactsList();
-    }
+    if (!(await createBtn.isVisible().catch(() => false))) await this.openContactsList();
 
-    await createBtn.waitFor({ state: 'visible', timeout: 15000 });
+    await createBtn.waitFor({ state: 'visible', timeout: ELEMENT_TIMEOUT_MS });
     await this.showSpotlight(ESPO_SELECTORS.createContactBtn, 'New Contact Form', true);
     await createBtn.click();
 
-    await page.locator(FIELD_SELECTORS.lastName).waitFor({ state: 'visible', timeout: 15000 });
+    await page.locator(FIELD_SELECTORS.lastName).waitFor({ state: 'visible', timeout: ELEMENT_TIMEOUT_MS });
     await this.showSpotlight(FIELD_SELECTORS.firstName, 'Contact Name Fields', false);
     return this.readScreenSnapshot();
   }
 
   async highlightField(field: ContactFieldName, label?: string): Promise<ScreenSnapshot> {
-    const selector = FIELD_CONTAINER_SELECTORS[field] || FIELD_SELECTORS[field];
-    await this.showSpotlight(selector, label || field, false);
+    await this.showSpotlight(FIELD_CONTAINER_SELECTORS[field], label || field, false);
     return this.readScreenSnapshot();
   }
 
   async fillField(field: ContactFieldName, value: string): Promise<FillFieldOutcome> {
     const page = this.getPage();
     const selector = FIELD_SELECTORS[field];
-    const containerSelector = FIELD_CONTAINER_SELECTORS[field];
-
-    await this.showSpotlight(containerSelector, `Setting ${field}`, true);
+    await this.showSpotlight(FIELD_CONTAINER_SELECTORS[field], `Setting ${field}`, true);
 
     if (field === 'salutation') {
       const normalized = normalizeSalutation(value);
-      const ctrl = page.locator(selector);
-      await ctrl.click();
-      const option = page.locator(
-        `.cell[data-name="name"] .selectize-dropdown-content .option[data-value="${normalized}"]`
-      );
+      if (!normalized) {
+        const snap = await this.readScreenSnapshot();
+        return {
+          ok: false,
+          verifiedValue: snap.fields.salutation,
+          error: `Unsupported salutation "${value}". Valid options: ${SALUTATION_OPTIONS.join(', ')}`,
+          snapshot: snap,
+        };
+      }
+      await page.locator(selector).click();
+      const option = page.locator(ESPO_SELECTORS.salutationOption(normalized));
       if ((await option.count()) === 0) {
         await page.keyboard.press('Escape');
         const snap = await this.readScreenSnapshot();
         return {
           ok: false,
           verifiedValue: snap.fields.salutation,
-          error: `Unsupported salutation "${value}". Valid options: Mr., Ms., Mrs., Dr.`,
+          error: `Salutation option "${normalized}" is not offered by this EspoCRM instance.`,
           snapshot: snap,
         };
       }
       await option.first().click();
       const snap = await this.readScreenSnapshot();
-      return {
-        ok: snap.fields.salutation === normalized,
-        verifiedValue: snap.fields.salutation,
-        snapshot: snap,
-      };
+      return { ok: snap.fields.salutation === normalized, verifiedValue: snap.fields.salutation, snapshot: snap };
     }
 
     if (field === 'account') {
@@ -408,9 +504,9 @@ export class EspoBrowserDriver implements IBrowserDriver {
         .first()
         .waitFor({ state: 'visible', timeout: 2500 })
         .catch(() => {});
-
-      const rawCandidates = await suggestions.allInnerTexts().catch(() => [] as string[]);
-      const candidates = rawCandidates.map((c) => c.trim()).filter(Boolean);
+      const candidates = (await suggestions.allInnerTexts().catch(() => [] as string[]))
+        .map((c) => c.trim())
+        .filter(Boolean);
 
       if (candidates.length === 0) {
         await input.fill('');
@@ -420,28 +516,26 @@ export class EspoBrowserDriver implements IBrowserDriver {
           verifiedValue: snap.fields.account,
           ambiguous: true,
           candidates: [],
-          error: `No existing Account matched "${value}" in EspoCRM.`,
+          error: `No existing Account matched "${value}".`,
           snapshot: snap,
         };
       }
 
+      // Only auto-link on an exact name match, or a single unambiguous prefix match.
       const normQuery = value.trim().toLowerCase();
       const exactIdx = candidates.findIndex((c) => c.toLowerCase() === normQuery);
       const singlePrefixMatch =
-        candidates.length === 1 &&
-        normQuery.length >= 3 &&
-        candidates[0].toLowerCase().startsWith(normQuery);
+        candidates.length === 1 && normQuery.length >= 3 && candidates[0].toLowerCase().startsWith(normQuery);
 
       if (exactIdx >= 0 || singlePrefixMatch) {
-        const chosenIdx = exactIdx >= 0 ? exactIdx : 0;
-        await suggestions.nth(chosenIdx).click();
-        await page.waitForTimeout(200);
+        await suggestions.nth(exactIdx >= 0 ? exactIdx : 0).click();
+        await page
+          .locator(ESPO_SELECTORS.accountTag)
+          .first()
+          .waitFor({ state: 'visible', timeout: 3000 })
+          .catch(() => {});
         const snap = await this.readScreenSnapshot();
-        return {
-          ok: snap.fields.account.length > 0,
-          verifiedValue: snap.fields.account,
-          snapshot: snap,
-        };
+        return { ok: snap.fields.account.length > 0, verifiedValue: snap.fields.account, snapshot: snap };
       }
 
       await input.fill('');
@@ -451,31 +545,29 @@ export class EspoBrowserDriver implements IBrowserDriver {
         verifiedValue: snap.fields.account,
         ambiguous: true,
         candidates: candidates.slice(0, 5),
-        error: `Found matching accounts: ${candidates.slice(0, 5).join(', ')}`,
+        error: `Several accounts matched "${value}".`,
         snapshot: snap,
       };
     }
 
-    // Standard text / email / phone / textarea inputs
     const locator = page.locator(selector).first();
-    await locator.waitFor({ state: 'visible', timeout: 10000 });
+    await locator.waitFor({ state: 'visible', timeout: 10_000 });
     await locator.click();
     await locator.fill('');
-    const delay = value.length > 40 ? 8 : 22;
-    await locator.pressSequentially(value, { delay });
+    await locator.pressSequentially(value, { delay: value.length > 40 ? 8 : 22 });
     await locator.evaluate((el) => {
       el.dispatchEvent(new Event('change', { bubbles: true }));
       (el as HTMLElement).blur();
     });
 
+    // Verification by read-back: what matters is what the page holds, not what we typed.
     const verified = await locator.inputValue();
     const snap = await this.readScreenSnapshot();
     const matches = valuesMatch(field, value, verified);
-
     return {
       ok: matches,
       verifiedValue: verified,
-      ...(matches ? {} : { error: `DOM readback "${verified}" differed from "${value}"` }),
+      ...(matches ? {} : { error: `Field shows "${verified}" instead of "${value}"` }),
       snapshot: snap,
     };
   }
@@ -487,19 +579,16 @@ export class EspoBrowserDriver implements IBrowserDriver {
 
     if (field === 'salutation') {
       await page.locator(selector).click();
-      const emptyOpt = page.locator(
-        `.cell[data-name="name"] .selectize-dropdown-content .option[data-value=""]`
-      );
+      const emptyOpt = page.locator(ESPO_SELECTORS.salutationOption(''));
       if (await emptyOpt.count()) await emptyOpt.first().click();
+      else await page.keyboard.press('Escape');
       return this.readScreenSnapshot();
     }
 
     if (field === 'account') {
-      const removeBtns = page.locator('.cell[data-name="accounts"] .link-multiple-item a.remove');
+      const removeBtns = page.locator(ESPO_SELECTORS.accountRemoveBtn);
       const count = await removeBtns.count();
-      for (let i = 0; i < count; i++) {
-        await removeBtns.first().click();
-      }
+      for (let i = 0; i < count; i++) await removeBtns.first().click();
       await page.locator(selector).first().fill('').catch(() => {});
       return this.readScreenSnapshot();
     }
@@ -508,151 +597,242 @@ export class EspoBrowserDriver implements IBrowserDriver {
     return this.readScreenSnapshot();
   }
 
+  /**
+   * Clicks Save and determines the outcome from EspoCRM's own API response (POST /api/v1/Contact),
+   * cross-checked with the UI. Possible outcomes:
+   *  - saved      : 2xx with a record id (then the detail view is opened if the SPA did not navigate)
+   *  - duplicate  : 409 / duplicate dialog — nothing was written
+   *  - validation : client-side validation stopped the request — nothing was written
+   *  - failed     : the server rejected the request
+   *  - unknown    : no response observed in time — the record may or may not exist
+   */
   async clickSaveAndVerify(opts: { confirmDuplicate?: boolean } = {}): Promise<SaveOutcome> {
     const page = this.getPage();
-
-    // If duplicate modal is ALREADY open and user explicitly approved duplicate save:
     const dupSave = page.locator(ESPO_SELECTORS.duplicateSaveBtn);
+
+    const responsePromise = page
+      .waitForResponse((r) => isContactApi(r, 'POST'), { timeout: SAVE_RESPONSE_TIMEOUT_MS })
+      .catch(() => null);
+
     if (opts.confirmDuplicate && (await dupSave.isVisible().catch(() => false))) {
       await this.showSpotlight(ESPO_SELECTORS.duplicateSaveBtn, 'Confirm Duplicate Save', true);
       await dupSave.click();
     } else {
       const saveBtn = page.locator(ESPO_SELECTORS.saveBtn);
-      await saveBtn.waitFor({ state: 'visible', timeout: 10000 });
+      await saveBtn.waitFor({ state: 'visible', timeout: 10_000 });
       await this.showSpotlight(ESPO_SELECTORS.saveBtn, 'Saving Contact', true);
       await saveBtn.click();
     }
 
-    // Safe non-rejecting race between navigation, duplicate warning modal, and validation errors
-    const raceResult = await Promise.race([
-      page
-        .waitForURL(/#Contact\/view\/[a-zA-Z0-9]+/, { timeout: 10000 })
-        .then(() => 'view' as const)
-        .catch(() => 'timeout' as const),
-      dupSave
-        .waitFor({ state: 'visible', timeout: 9500 })
-        .then(() => 'dup' as const)
-        .catch(() => 'timeout' as const),
-      page
-        .locator('.has-error .help-block, .popover-content, .alert-danger')
-        .first()
-        .waitFor({ state: 'visible', timeout: 9500 })
-        .then(() => 'validation' as const)
-        .catch(() => 'timeout' as const),
-    ]);
+    // Client-side validation means no request is sent at all, so it must race the response.
+    const validationPromise = page
+      .locator(VALIDATION_SELECTOR)
+      .first()
+      .waitFor({ state: 'visible', timeout: SAVE_RESPONSE_TIMEOUT_MS })
+      .then(() => 'validation' as const)
+      .catch(() => null);
 
-    if (raceResult === 'dup') {
-      if (opts.confirmDuplicate) {
-        logger.info('Duplicate warning modal confirmed by user; clicking Save');
-        await this.showSpotlight(ESPO_SELECTORS.duplicateSaveBtn, 'Confirm Duplicate Save', true);
-        await dupSave.click();
-        await page.waitForURL(/#Contact\/view\/[a-zA-Z0-9]+/, { timeout: 10000 }).catch(() => {});
-      } else {
-        const snap = await this.readScreenSnapshot();
-        return {
-          ok: false,
-          duplicateWarning: true,
-          error: 'EspoCRM detected a possible duplicate contact.',
-          snapshot: snap,
-        };
-      }
+    type SaveSignal = { kind: 'response'; r: Response | null } | { kind: 'validation' };
+    const viaResponse = responsePromise.then((r): SaveSignal => ({ kind: 'response', r }));
+    const viaValidation = validationPromise.then(
+      (v): SaveSignal | Promise<SaveSignal> => (v ? { kind: 'validation' } : viaResponse)
+    );
+    let first: SaveSignal = await Promise.race([viaResponse, viaValidation]);
+
+    if (first.kind === 'validation') {
+      // A leftover error marker must not mask a request that is actually in flight.
+      const late = await Promise.race([
+        responsePromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      ]);
+      if (late) first = { kind: 'response', r: late };
     }
 
-    if (raceResult === 'validation') {
+    if (first.kind === 'validation') {
       const snap = await this.readScreenSnapshot();
       return {
         ok: false,
-        error: snap.validationErrors.join('; ') || 'Form validation failed on screen.',
+        outcome: 'validation',
+        error: snap.validationErrors.join('; ') || 'EspoCRM rejected the form (validation).',
         snapshot: snap,
       };
+    }
+
+    const response = first.r;
+    if (!response) {
+      // No API response observed. The SPA may still have navigated (e.g. response missed).
+      const snap = await this.readScreenSnapshot();
+      if (snap.route === 'contact_view' && snap.savedRecord?.id) {
+        return {
+          ok: true,
+          outcome: 'saved',
+          recordId: snap.savedRecord.id,
+          savedName: snap.savedRecord.name,
+          url: snap.url,
+          snapshot: snap,
+        };
+      }
+      if (snap.duplicateModalOpen) {
+        return { ok: false, outcome: 'duplicate', duplicateWarning: true, error: 'Possible duplicate contact.', snapshot: snap };
+      }
+      return {
+        ok: false,
+        outcome: 'unknown',
+        error: `No response from EspoCRM within ${SAVE_RESPONSE_TIMEOUT_MS / 1000}s.`,
+        snapshot: snap,
+      };
+    }
+
+    const status = response.status();
+    if (status === 409) {
+      await dupSave.waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+      const snap = await this.readScreenSnapshot();
+      return { ok: false, outcome: 'duplicate', duplicateWarning: true, error: 'EspoCRM detected a possible duplicate contact.', snapshot: snap };
+    }
+
+    if (status < 200 || status >= 300) {
+      const reason = response.headers()['x-status-reason'] || response.statusText();
+      const snap = await this.readScreenSnapshot();
+      return {
+        ok: false,
+        outcome: 'failed',
+        error: `EspoCRM rejected the save (HTTP ${status}${reason ? `: ${reason}` : ''}).`,
+        snapshot: snap,
+      };
+    }
+
+    const body = (await response.json().catch(() => ({}))) as ContactApiRecord;
+    if (!body.id) {
+      const snap = await this.readScreenSnapshot();
+      return { ok: false, outcome: 'unknown', error: 'Save response had no record id.', snapshot: snap };
     }
 
     await page
+      .waitForURL(new RegExp(`#Contact/view/${body.id}`), { timeout: VIEW_TRANSITION_TIMEOUT_MS })
+      .catch(async () => {
+        await this.navigateHash(page, `Contact/view/${body.id}`);
+      });
+    await page
       .locator(ESPO_SELECTORS.detailHeaderTitle)
-      .waitFor({ state: 'visible', timeout: 8000 })
+      .waitFor({ state: 'visible', timeout: VIEW_TRANSITION_TIMEOUT_MS })
       .catch(() => {});
-
     const snap = await this.readScreenSnapshot();
-    if (snap.route === 'contact_view' && snap.savedRecord?.id) {
-      await this.showSpotlight(ESPO_SELECTORS.detailHeaderTitle, 'Contact Saved!', false);
-      return {
-        ok: true,
-        recordId: snap.savedRecord.id,
-        savedName: snap.savedRecord.name,
-        url: snap.url,
-        snapshot: snap,
-      };
+    if (snap.route === 'contact_view') {
+      await this.showSpotlight(ESPO_SELECTORS.detailHeaderTitle, 'Contact Saved', false);
     }
-
     return {
-      ok: false,
-      error:
-        snap.validationErrors.join('; ') ||
-        `Page remained on route ${snap.route} instead of transitioning to #Contact/view/<id>`,
+      ok: true,
+      outcome: 'saved',
+      recordId: body.id,
+      savedName: body.name || snap.savedRecord?.name || '',
+      url: snap.url,
       snapshot: snap,
     };
+  }
+
+  /** Runs a Contacts list text search and returns EspoCRM's own JSON result. */
+  private async searchContacts(page: Page, query: string): Promise<ContactApiRecord[]> {
+    const input = page.locator(ESPO_SELECTORS.listSearchInput);
+    await input.waitFor({ state: 'visible', timeout: ELEMENT_TIMEOUT_MS });
+    const listResponse = page.waitForResponse(
+      (r) => isContactApi(r, 'GET') && r.url().includes('textFilter'),
+      { timeout: SEARCH_RESPONSE_TIMEOUT_MS }
+    );
+    await input.fill(query);
+    await page.locator(ESPO_SELECTORS.listSearchBtn).click();
+    const resp = await listResponse;
+    const json = (await resp.json().catch(() => ({}))) as { list?: ContactApiRecord[] };
+    return json.list ?? [];
+  }
+
+  /**
+   * Looks a contact up in a background tab of the same (logged-in) context, so the user's form on
+   * the visible page is never disturbed.
+   */
+  async findContact(fp: ContactFingerprint): Promise<FoundContact | null> {
+    if (!this.context) return null;
+    const page = await this.context.newPage();
+    try {
+      await page.goto(`${envConfig.ESPO_URL.replace(/#.*$/, '')}#Contact`, {
+        waitUntil: 'domcontentloaded',
+        timeout: NAV_TIMEOUT_MS,
+      });
+      await this.loginOn(page);
+      const query = fp.email || `${fp.firstName} ${fp.lastName}`.trim();
+      const list = await this.searchContacts(page, query);
+      const first = fp.firstName.toLowerCase();
+      const last = fp.lastName.toLowerCase();
+      const match = list.find((rec) => {
+        const name = (rec.name || '').toLowerCase();
+        const nameOk = name.includes(last) && (!first || name.includes(first));
+        const emailOk = !fp.email || (rec.emailAddress || '').toLowerCase() === fp.email;
+        return Boolean(rec.id) && nameOk && emailOk;
+      });
+      return match?.id ? { id: match.id, name: match.name || '', email: match.emailAddress || undefined } : null;
+    } catch (err) {
+      this.log.warn('findContact failed', { error: (err as Error).message });
+      return null;
+    } finally {
+      await page.close().catch(() => {});
+    }
   }
 
   async openSavedContact(opts: { recordId?: string; name?: string }): Promise<OpenRecordOutcome> {
     const page = this.getPage();
 
     if (opts.recordId) {
-      await this.navigateHash(`Contact/view/${opts.recordId}`);
+      await this.navigateHash(page, `Contact/view/${opts.recordId}`);
+      await this.dismissDiscardPromptIfOpen(page);
       await page
         .locator(ESPO_SELECTORS.detailHeaderTitle)
-        .waitFor({ state: 'visible', timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10_000 })
         .catch(() => {});
       const snap = await this.readScreenSnapshot();
       return {
         ok: snap.route === 'contact_view',
         recordId: snap.savedRecord?.id,
+        ...(snap.route !== 'contact_view' ? { error: 'Record view did not open' } : {}),
         snapshot: snap,
       };
     }
 
     await this.openContactsList();
     if (opts.name) {
-      const filterInput = page.locator(ESPO_SELECTORS.listSearchInput);
-      if (await filterInput.isVisible().catch(() => false)) {
-        await filterInput.fill(opts.name);
-        await page.locator(ESPO_SELECTORS.listSearchBtn).click();
-        await page.waitForTimeout(800);
-      }
-      const matchLink = page.locator(ESPO_SELECTORS.listFirstLink, { hasText: opts.name }).first();
-      if ((await matchLink.count()) > 0) {
-        await matchLink.click();
-        await page
-          .locator(ESPO_SELECTORS.detailHeaderTitle)
-          .waitFor({ state: 'visible', timeout: 10000 })
-          .catch(() => {});
-      }
+      const list = await this.searchContacts(page, opts.name).catch(() => []);
+      const wanted = opts.name.toLowerCase();
+      const match = list.find((r) => (r.name || '').toLowerCase().includes(wanted)) ?? list[0];
+      if (match?.id) return this.openSavedContact({ recordId: match.id });
     }
 
     const snap = await this.readScreenSnapshot();
-    return {
-      ok: snap.route === 'contact_view',
-      recordId: snap.savedRecord?.id,
-      ...(snap.route !== 'contact_view' ? { error: 'Contact record not found on screen' } : {}),
-      snapshot: snap,
-    };
+    return { ok: false, error: `No contact named "${opts.name}" was found`, snapshot: snap };
   }
 
+  /** True when the open record view shows EspoCRM's "Restore" action, i.e. it is soft-deleted. */
+  private async isOpenRecordDeleted(page: Page): Promise<boolean> {
+    return (await page.locator(ESPO_SELECTORS.detailRestoreAction).count()) > 0;
+  }
+
+  /** Test/cleanup helper: deletes a contact through the UI. Idempotent; verifies the result. */
   async deleteContactById(recordId: string): Promise<boolean> {
     try {
       const page = this.getPage();
-      await this.navigateHash(`Contact/view/${recordId}`);
-      const toggle = page.locator(ESPO_SELECTORS.detailDropdownToggle).first();
-      await toggle.waitFor({ state: 'visible', timeout: 8000 });
+      await this.navigateHash(page, `Contact/view/${recordId}`);
+      await page.locator(ESPO_SELECTORS.detailHeaderTitle).waitFor({ state: 'visible', timeout: 10_000 });
+      if (await this.isOpenRecordDeleted(page)) return true;
+
+      const toggle = page.locator(`${ESPO_SELECTORS.detailDropdownToggle}:visible`).first();
       await toggle.click();
-      const delAction = page.locator(ESPO_SELECTORS.detailDeleteAction).first();
+      const delAction = page.locator(`${ESPO_SELECTORS.detailDeleteAction}:visible`).first();
       await delAction.waitFor({ state: 'visible', timeout: 5000 });
       await delAction.click();
       const confirmBtn = page.locator(ESPO_SELECTORS.deleteConfirmBtn).first();
       await confirmBtn.waitFor({ state: 'visible', timeout: 5000 });
       await confirmBtn.click();
-      await page.waitForURL(/#Contact($|\?)/, { timeout: 10000 }).catch(() => {});
+      await page.waitForURL(/#Contact($|\?)/, { timeout: 10_000 });
       return true;
-    } catch {
+    } catch (err) {
+      this.log.warn('deleteContactById failed', { recordId, error: (err as Error).message.slice(0, 200) });
       return false;
     }
   }
@@ -662,21 +842,18 @@ export class EspoBrowserDriver implements IBrowserDriver {
     const cancelBtn = page.locator(ESPO_SELECTORS.cancelBtn);
     if (await cancelBtn.isVisible().catch(() => false)) {
       await cancelBtn.click();
-      await this.dismissDiscardPromptIfOpen();
-      await page.waitForTimeout(300);
+      await this.dismissDiscardPromptIfOpen(page);
     }
     return this.openContactsList();
   }
 
+  getMainPage(): Page | null {
+    return this.page && !this.page.isClosed() ? this.page : null;
+  }
+
   async close(): Promise<void> {
-    try {
-      await this.context?.close();
-      await this.browser?.close();
-    } catch {
-      // Ignore cleanup errors
-    }
+    await this.context?.close().catch(() => {});
     this.page = null;
     this.context = null;
-    this.browser = null;
   }
 }
