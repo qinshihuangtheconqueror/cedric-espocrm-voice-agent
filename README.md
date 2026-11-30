@@ -93,6 +93,7 @@ Real examples from building this: a 25 s tool failure whose screenshot showed th
 | `pnpm run smoke:driver` | The Playwright driver against the **real** demo, no LLM: login, read-back fills, network-verified save, 409 duplicate payload ids, background lookup, verified cleanup | network |
 | `pnpm run test:e2e:voice` | **Realtime voice with real speech**: explore by voice, open the form, dictate, barge in mid-explanation, correct, confirm and save by voice, cleanup | Live-enabled key, Windows |
 | `pnpm run test:e2e` | Turn-based: server + Chromium + EspoCRM + Gemini, including an interrupt while a browser action runs | key |
+| `pnpm run test:conversations` | **Adversarial conversations** against the live system — unsupported request, destructive request, save demanded without consent, change of mind, out-of-order question, "maybe" is not a yes, no early "saved" claim, happy path: 22 behavioural checks | Live-enabled key |
 | `pnpm run bench:latency`, `probe:live`, `probe:gemini` | Latency p50/p95; model availability on your key | key |
 
 Key safety tests were mutation-checked (disabling the rule makes them fail). The realtime path and the save/idempotency path were each **cross-reviewed by a different model** (Antigravity/Gemini and Codex); every finding was reproduced in a test before it was fixed — 18 in total. The real-speech E2E then found what no review did: Gemini folding speech said over a still-talking agent into the next turn, which is why overlapped speech is context-only.
@@ -109,6 +110,8 @@ pnpm run build && pnpm start      # http://localhost:3100
 ```
 
 Click **Start Live Demo**, turn on **Mic** (headphones recommended) and just talk — or type. The header switches between Realtime and Turn-based.
+
+**Putting it online:** see [DEPLOY.md](DEPLOY.md) (quick tunnel or container host).
 
 **Container:** `docker build -t cedric-agent . && docker run --rm -p 3100:3100 --shm-size=1g -e GEMINI_API_KEY=... cedric-agent` (official Playwright base image matching the bundled Chromium; health check on `/health`). The image has not been built in CI yet.
 
