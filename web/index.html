@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Cedric × EspoCRM — Live Voice AI Onboarding Agent</title>
+    <title>Cedric EspoCRM Agent</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -16,8 +16,8 @@
         <div class="pill-badge">CEDRIC CHALLENGE PROTOTYPE · ESPOCRM LIVE DEMO</div>
         <h1>Interactive Voice Agent for EspoCRM</h1>
         <p class="subtitle">
-          Watch Cedric navigate live EspoCRM via Playwright CDP screencast, verify every DOM field in real time,
-          and pause cleanly whenever you interrupt before Save.
+          Watch Cedric operate a live EspoCRM in a real browser, verify every field it types,
+          and stop cleanly whenever you interrupt. Nothing is saved until you say yes to a read-back.
         </p>
 
         <div class="lobby-grid">
@@ -48,7 +48,7 @@
         </div>
 
         <p class="hint">
-          Tip: Headphones are recommended for hands-free full-duplex barge-in. A Push-to-Talk &amp; Text bar are also built in.
+          Tip: use headphones for hands-free voice interruption (speakers can echo into the mic). Push-to-talk and a text bar are also available.
         </p>
       </div>
     </main>
@@ -99,6 +99,7 @@
         <details class="inspector" open>
           <summary>
             <span>Live DOM State &amp; Guard</span>
+            <span id="latency-pill" class="lock-pill metrics" title="Latency of the last turn">no turns yet</span>
             <span id="confirm-lock-pill" class="lock-pill unlocked">UNCONFIRMED</span>
           </summary>
           <div class="inspector-body">
@@ -113,7 +114,7 @@
             <button class="chip" data-prompt="Fill in John Smith, email john.smith@cedric.io, phone 555-0192">Fill John Smith</button>
             <button class="chip" data-prompt="Wait, change the first name to Jon without an H">Interrupt: Jon</button>
             <button class="chip" data-prompt="What is the Accounts field for?">Ask mid-flow</button>
-            <button class="chip" data-prompt="Yes, looks good, please save it">Confirm &amp; Save</button>
+            <button class="chip" data-prompt="Yes, save it">Yes, save</button>
           </div>
 
           <form id="text-form" class="text-form">

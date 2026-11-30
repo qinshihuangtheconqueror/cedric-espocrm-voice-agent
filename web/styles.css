@@ -429,6 +429,21 @@ select {
   background: rgba(34, 197, 94, 0.18);
   color: var(--green);
 }
+.lock-pill.pending {
+  background: rgba(96, 165, 250, 0.18);
+  color: #93c5fd;
+}
+.lock-pill.metrics {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  font-weight: 600;
+  margin-left: auto;
+  margin-right: 8px;
+}
+#crm-canvas.input-blocked {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+}
 .inspector-body {
   padding: 0 14px 10px;
   overflow-y: auto;
