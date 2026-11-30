@@ -16,6 +16,7 @@ async function startSession(opts: { idleTimeoutMs?: number; inputSink?: ManualIn
     driver: espo,
     metrics,
     initialTts: 'none',
+    initialMode: 'hybrid',
     greeting: null,
     idleTimeoutMs: opts.idleTimeoutMs ?? 60_000,
     manualSyncDelayMs: 5,
@@ -146,7 +147,7 @@ describe('DemoSession end to end (fake browser, scripted model)', () => {
     await t.send({ type: 'key', action: 'down', key: 'F12' });
     await t.send({ type: 'text', text: '' });
     await t.send({ type: 'teleport' });
-    await t.session.handleRawMessage(Buffer.from([1, 2, 3]), true);
+    await t.session.handleRawMessage(Buffer.from([1, 2, 3]), true); // wrong tag + odd length
     const errors = t.socket.events('error');
     expect(errors).toHaveLength(5);
     expect(errors.every((e) => e.code === 'BAD_EVENT')).toBe(true);
@@ -203,9 +204,81 @@ describe('DemoSession end to end (fake browser, scripted model)', () => {
 
   it('answers NOT_READY to events that arrive before the browser is up', async () => {
     const socket = new FakeSocket();
-    const session = new DemoSession(socket, { driver: new FakeEspo(), greeting: null, initialTts: 'none' });
+    const session = new DemoSession(socket, { driver: new FakeEspo(), greeting: null, initialTts: 'none', initialMode: 'hybrid' });
     sessions.push(session);
     await session.handleRawMessage(JSON.stringify({ type: 'text', text: 'hello' }), false);
     expect(socket.events('error')[0].code).toBe('NOT_READY');
+  });
+});
+
+describe('DemoSession voice modes', () => {
+  it('falls back to turn-based voice when the realtime engine cannot connect, and tells the client', async () => {
+    const socket = new FakeSocket();
+    const model = new ScriptedModel();
+    const modes: string[] = [];
+    const session = new DemoSession(socket, {
+      driver: new FakeEspo(),
+      greeting: null,
+      initialTts: 'none',
+      initialMode: 'live',
+      createEngine: (args) => {
+        modes.push(args.mode);
+        if (args.mode === 'live') {
+          return {
+            kind: 'live',
+            start: async () => {
+              throw new Error('Live API not enabled for this key');
+            },
+            isTurnActive: () => false,
+            submitText: async () => {},
+            submitAudio: async () => {},
+            injectContext: () => {},
+            cancelOutput: () => [],
+            setTtsProvider: () => {},
+            speakStandalone: () => {},
+            seedTranscript: () => {},
+            stop: async () => {},
+          };
+        }
+        return new HybridVoiceEngine({ ...args, model, config: { textModel: 'm', fallbackModels: [] } });
+      },
+    });
+    sessions.push(session);
+    await session.init();
+    expect(modes).toEqual(['live', 'hybrid']);
+    expect(session.getModeForTest()).toBe('hybrid');
+    expect(socket.events('session.ready')[0].mode).toBe('hybrid');
+  });
+
+  it('forwards valid microphone frames to the realtime engine and rejects malformed ones', async () => {
+    const socket = new FakeSocket();
+    const pushed: number[] = [];
+    const session = new DemoSession(socket, {
+      driver: new FakeEspo(),
+      greeting: null,
+      initialTts: 'none',
+      initialMode: 'live',
+      createEngine: () => ({
+        kind: 'live',
+        start: async () => {},
+        isTurnActive: () => false,
+        submitText: async () => {},
+        submitAudio: async () => {},
+        pushAudio: (pcm) => pushed.push(pcm.length),
+        injectContext: () => {},
+        cancelOutput: () => [],
+        setTtsProvider: () => {},
+        speakStandalone: () => {},
+        seedTranscript: () => {},
+        stop: async () => {},
+      }),
+    });
+    sessions.push(session);
+    await session.init();
+    await session.handleRawMessage(Buffer.concat([Buffer.from([0x03]), Buffer.alloc(3200)]), true);
+    await session.handleRawMessage(Buffer.concat([Buffer.from([0x03]), Buffer.alloc(3)]), true);
+    await session.handleRawMessage(Buffer.concat([Buffer.from([0x03]), Buffer.alloc(70_000)]), true);
+    expect(pushed).toEqual([3200]);
+    expect(socket.events('error').filter((e) => e.code === 'BAD_EVENT')).toHaveLength(2);
   });
 });

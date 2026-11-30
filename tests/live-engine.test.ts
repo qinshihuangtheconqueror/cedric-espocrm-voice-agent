@@ -1,0 +1,265 @@
+import type { FunctionResponse, LiveConnectParameters, LiveServerMessage } from '@google/genai';
+import { describe, expect, it } from 'vitest';
+import { createInitialSessionState } from '../src/core/state.js';
+import type { ToolResultPayload } from '../src/core/tools.js';
+import type { VoiceEngineCallbacks } from '../src/voice/engine.js';
+import { LiveVoiceEngine, type LiveConnector, type LiveSessionLike } from '../src/voice/live.js';
+import { sleep, waitUntil } from './helpers/fakes.js';
+
+// ---------------------------------------------------------------------------------------------
+// Fake Gemini Live server
+// ---------------------------------------------------------------------------------------------
+
+class FakeLiveSession implements LiveSessionLike {
+  realtime: Array<Record<string, unknown>> = [];
+  clientContent: Array<Record<string, unknown>> = [];
+  toolResponses: FunctionResponse[][] = [];
+  closed = false;
+  constructor(private readonly params: LiveConnectParameters) {}
+  emit(msg: LiveServerMessage) {
+    this.params.callbacks.onmessage(msg);
+  }
+  serverClose(code = 1011, reason = 'server going away') {
+    this.params.callbacks.onclose?.({ code, reason } as CloseEvent);
+  }
+  sendRealtimeInput(p: Record<string, unknown>) {
+    this.realtime.push(p);
+  }
+  sendClientContent(p: Record<string, unknown>) {
+    this.clientContent.push(p);
+  }
+  sendToolResponse(p: { functionResponses: FunctionResponse[] }) {
+    this.toolResponses.push(p.functionResponses);
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
+class FakeLiveServer implements LiveConnector {
+  connects: LiveConnectParameters[] = [];
+  sessions: FakeLiveSession[] = [];
+  unavailable = new Set<string>();
+  async connect(params: LiveConnectParameters): Promise<LiveSessionLike> {
+    this.connects.push(params);
+    if (this.unavailable.has(params.model)) throw new Error(`${params.model} not available`);
+    const s = new FakeLiveSession(params);
+    this.sessions.push(s);
+    // Reproduces the real SDK ordering: setupComplete arrives BEFORE connect() resolves.
+    params.callbacks.onmessage({ setupComplete: {} } as LiveServerMessage);
+    return s;
+  }
+  get live(): FakeLiveSession {
+    return this.sessions.at(-1)!;
+  }
+}
+
+const heard = (text: string): LiveServerMessage => ({ serverContent: { inputTranscription: { text } } }) as LiveServerMessage;
+const says = (text: string): LiveServerMessage => ({ serverContent: { outputTranscription: { text } } }) as LiveServerMessage;
+const audio = (bytes = 480): LiveServerMessage =>
+  ({
+    serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: Buffer.alloc(bytes).toString('base64') } }] } },
+  }) as LiveServerMessage;
+const turnComplete = (): LiveServerMessage => ({ serverContent: { turnComplete: true } }) as LiveServerMessage;
+const interrupted = (): LiveServerMessage => ({ serverContent: { interrupted: true } }) as LiveServerMessage;
+let fcId = 0;
+const toolCall = (...calls: Array<{ name: string; args?: Record<string, unknown> }>): LiveServerMessage =>
+  ({ toolCall: { functionCalls: calls.map((c) => ({ id: `fc${++fcId}`, name: c.name, args: c.args ?? {} })) } }) as LiveServerMessage;
+
+function harness(opts: { toolDelayMs?: number; consentSettleMs?: number } = {}) {
+  const state = createInitialSessionState('live-test');
+  const server = new FakeLiveServer();
+  const log: string[] = [];
+  const executed: Array<{ name: string; transcript: string; turn: number }> = [];
+  const audioChunks: number[] = [];
+  let interruptions: string[] = [];
+  const callbacks: VoiceEngineCallbacks = {
+    onUserTurnStart: ({ kind, transcript }) => {
+      state.userTurnSeq += 1;
+      state.lastUserTranscript = transcript ?? '';
+      log.push(`turn${state.userTurnSeq}:${kind}:${transcript ?? '∅'}`);
+    },
+    onUserTranscript: (text) => {
+      state.lastUserTranscript = text;
+      log.push(`late:${text}`);
+    },
+    onUserPartial: (text) => log.push(`partial:${text}`),
+    onAgentText: (text) => log.push(`agent:${text}`),
+    onAgentPartial: () => {},
+    onAudioChunk: (pcm, epoch) => audioChunks.push(epoch),
+    onWavClip: () => {},
+    onBrowserSpeak: () => {},
+    onModelCall: () => {},
+    onTurnEnd: () => log.push('end'),
+    onServerInterrupted: (h) => interruptions.push(h),
+    onPolicyViolation: (code) => log.push(`violation:${code}`),
+    onFatal: (reason) => log.push(`fatal:${reason}`),
+  };
+  const executeTool = async (_id: string, name: string): Promise<ToolResultPayload> => {
+    executed.push({ name, transcript: state.lastUserTranscript, turn: state.userTurnSeq });
+    if (opts.toolDelayMs) await sleep(opts.toolDelayMs);
+    return { ok: true, status: 'ok', phase: state.phase, dom: state.domSnapshot, llm_instruction: 'done' };
+  };
+  const engine = new LiveVoiceEngine({
+    getState: () => state,
+    executeTool,
+    callbacks,
+    connector: server,
+    config: {
+      models: ['live-primary', 'live-backup'],
+      consentSettleMs: opts.consentSettleMs ?? 60,
+      consentSettleMaxMs: 600,
+      maxReconnects: 2,
+    },
+  });
+  return { state, server, engine, log, executed, audioChunks, interruptions: () => interruptions, resetInterruptions: () => (interruptions = []) };
+}
+
+describe('LiveVoiceEngine', () => {
+  it('connects even when setupComplete arrives before connect() resolves, with resumption and compression on', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.engine.pushAudio(Buffer.alloc(320));
+    expect(h.server.live.realtime[0]).toMatchObject({ audio: { mimeType: 'audio/pcm;rate=16000' } });
+    const config = h.server.connects[0].config!;
+    expect(config.sessionResumption).toEqual({});
+    expect(config.contextWindowCompression).toBeDefined();
+    expect(config.inputAudioTranscription).toBeDefined();
+  });
+
+  it('falls back to the next Live model when the first is unavailable', async () => {
+    const h = harness();
+    h.server.unavailable.add('live-primary');
+    await h.engine.start();
+    expect(h.engine.model).toBe('live-backup');
+  });
+
+  it('commits the spoken user turn BEFORE the first tool of that turn runs', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.live.emit(heard('Open the '));
+    h.server.live.emit(heard('contacts list.'));
+    h.server.live.emit(toolCall({ name: 'open_contacts_list' }));
+    await waitUntil(() => h.server.live.toolResponses.length === 1);
+    expect(h.executed).toEqual([{ name: 'open_contacts_list', transcript: 'Open the contacts list.', turn: 1 }]);
+    expect(h.log.slice(0, 3)).toEqual(['partial:Open the', 'partial:Open the contacts list.', 'turn1:audio:Open the contacts list.']);
+    expect(h.server.live.toolResponses[0][0]).toMatchObject({ name: 'open_contacts_list', response: { output: { ok: true } } });
+  });
+
+  it('waits for the transcript to settle before a consent tool ("Yes, but change the email" is not a yes)', async () => {
+    const h = harness({ consentSettleMs: 150 });
+    await h.engine.start();
+    h.server.live.emit(heard('Yes,'));
+    h.server.live.emit(toolCall({ name: 'confirm_contact_details' }));
+    await sleep(40);
+    h.server.live.emit(heard(' but change the email first'));
+    await waitUntil(() => h.executed.length === 1);
+    expect(h.executed[0].transcript).toBe('Yes, but change the email first');
+  });
+
+  it('treats speech heard while the agent talks as the NEXT utterance, never as part of the judged turn', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.live.emit(heard('What is the account field?'));
+    h.server.live.emit(audio());
+    h.server.live.emit(says('The account field links'));
+    h.server.live.emit(heard('Stop, change'));
+    h.server.live.emit(interrupted());
+    expect(h.state.lastUserTranscript).toBe('What is the account field?');
+    expect(h.interruptions()).toEqual(['The account field links']);
+
+    h.server.live.emit(heard(' the name to Jon'));
+    h.server.live.emit(toolCall({ name: 'fill_contact_field', args: { field: 'firstName', value: 'Jon' } }));
+    await waitUntil(() => h.executed.length === 1);
+    expect(h.executed[0]).toEqual({ name: 'fill_contact_field', transcript: 'Stop, change the name to Jon', turn: 2 });
+  });
+
+  it('a manual stop drops the rest of the generation and its tool calls until the model finishes', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.live.emit(heard('Fill everything in'));
+    h.server.live.emit(audio());
+    expect(h.audioChunks).toHaveLength(1);
+    h.engine.cancelOutput(2);
+    h.server.live.emit(audio());
+    h.server.live.emit(toolCall({ name: 'fill_contact_field', args: { field: 'lastName', value: 'X' } }));
+    await waitUntil(() => h.server.live.toolResponses.length === 1);
+    expect(h.audioChunks).toHaveLength(1);
+    expect(h.executed).toHaveLength(0);
+    expect(h.server.live.toolResponses[0][0].response).toMatchObject({ output: { status: 'cancelled_before_start' } });
+    h.server.live.emit(turnComplete());
+    expect(h.log).not.toContain('end');
+
+    h.server.live.emit(heard('Hello?'));
+    h.server.live.emit(audio());
+    expect(h.audioChunks).toEqual([1, 2]);
+  });
+
+  it('a tool-call turn that completes silently is not the end of the exchange; the spoken follow-up is', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.live.emit(heard('Open contacts'));
+    h.server.live.emit(toolCall({ name: 'open_contacts_list' }));
+    await waitUntil(() => h.server.live.toolResponses.length === 1);
+    h.server.live.emit(turnComplete());
+    expect(h.log).not.toContain('end');
+    h.server.live.emit(audio());
+    h.server.live.emit(says('The contacts list is open.'));
+    h.server.live.emit(turnComplete());
+    expect(h.log.filter((l) => l === 'end')).toHaveLength(1);
+    expect(h.log).toContain('agent:The contacts list is open.');
+    expect(h.log.filter((l) => l.startsWith('turn'))).toHaveLength(1);
+  });
+
+  it('text input commits immediately with the exact text and resolves when the turn ends', async () => {
+    const h = harness();
+    await h.engine.start();
+    const done = h.engine.submitText('Yes, save it', 1);
+    expect(h.log).toEqual(['turn1:text:Yes, save it']);
+    expect(h.server.live.realtime.at(-1)).toEqual({ text: 'Yes, save it' });
+    h.server.live.emit(audio());
+    h.server.live.emit(turnComplete());
+    await done;
+  });
+
+  it('makes the agent correct itself when it claims a save that did not happen', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.live.emit(heard('Save it'));
+    h.server.live.emit(audio());
+    h.server.live.emit(says("I've saved the contact for you."));
+    h.server.live.emit(turnComplete());
+    expect(h.log).toContain('violation:PREMATURE_SAVE_CLAIM');
+    expect(String(h.server.live.realtime.at(-1)?.text)).toMatch(/NOT saved/);
+  });
+
+  it('reconnects with the resumption handle after the server closes the socket', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.live.emit({ sessionResumptionUpdate: { resumable: true, newHandle: 'handle-123' } } as LiveServerMessage);
+    h.server.live.serverClose(1011, 'going away');
+    await waitUntil(() => h.server.connects.length === 2, 3000);
+    expect(h.server.connects[1].config?.sessionResumption).toEqual({ handle: 'handle-123' });
+    h.engine.pushAudio(Buffer.alloc(320));
+    expect(h.server.live.realtime).toHaveLength(1);
+  });
+
+  it('reports a fatal error after reconnects are exhausted', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.server.unavailable.add('live-primary');
+    h.server.live.serverClose(1011, 'gone');
+    await waitUntil(() => h.log.some((l) => l.startsWith('fatal:')), 5000);
+  });
+
+  it('does not count a greeting as a user turn', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.engine.speakStandalone('Hi!', 1);
+    h.server.live.emit(audio());
+    h.server.live.emit(says('Hi!'));
+    h.server.live.emit(turnComplete());
+    expect(h.state.userTurnSeq).toBe(0);
+    expect(h.log).toContain('agent:Hi!');
+  });
+});

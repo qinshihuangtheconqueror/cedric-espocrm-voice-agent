@@ -2,18 +2,29 @@ import { z } from 'zod';
 import type { ScreenSnapshot, TraceEntry, WorkflowPhase } from './state.js';
 
 /**
- * Binary WebSocket frame tags (first byte of a binary message, server -> client only):
- * 0x01 = JPEG frame from the Playwright CDP screencast.
- * 0x04 = WAV TTS clip. Bytes [1..4] = uint32BE epoch, bytes [5..8] = uint32BE clipId.
- *        The clip's text is announced beforehand with a `voice.clip` JSON event so the client
- *        can report exactly what had been heard when the user barges in.
+ * Binary WebSocket frame tags (first byte of a binary message):
+ * 0x01 server->client  JPEG frame from the Playwright CDP screencast.
+ * 0x02 server->client  Realtime agent audio: [1..4] uint32BE epoch, then PCM s16le 24 kHz mono.
+ * 0x03 client->server  Realtime microphone audio: PCM s16le 16 kHz mono.
+ * 0x04 server->client  Turn-based TTS clip: [1..4] uint32BE epoch, [5..8] uint32BE clipId, then WAV.
+ *                      The clip's text is announced first with a `voice.clip` JSON event so the
+ *                      client can report exactly what had been heard when the user barges in.
  */
 export const BINARY_FRAME = {
   SCREENCAST_JPEG: 0x01,
+  PCM_24K_OUT: 0x02,
+  PCM_16K_IN: 0x03,
   WAV_TTS_OUT: 0x04,
 } as const;
 
 export const WAV_HEADER_BYTES = 9;
+export const PCM_HEADER_BYTES = 5;
+/** Largest accepted microphone frame: 2 s of 16 kHz s16le audio. */
+export const MAX_MIC_FRAME_BYTES = 16_000 * 2 * 2;
+
+export const VOICE_MODES = ['live', 'hybrid'] as const;
+/** live = Gemini Live full-duplex audio; hybrid = turn-based (browser STT -> LLM -> TTS clips). */
+export type VoiceMode = (typeof VOICE_MODES)[number];
 
 export const TTS_PROVIDERS = ['gemini', 'browser', 'none'] as const;
 export type TtsProvider = (typeof TTS_PROVIDERS)[number];
@@ -28,7 +39,8 @@ export interface EventBase {
 export type ToolEventStatus = 'running' | 'ok' | 'blocked' | 'cancelled' | 'error';
 
 export type ServerEventPayload =
-  | { type: 'session.ready'; tts: TtsProvider; espoUrl: string }
+  | { type: 'session.ready'; tts: TtsProvider; mode: VoiceMode; liveAvailable: boolean; espoUrl: string }
+  | { type: 'mode.changed'; mode: VoiceMode; reason?: string }
   | {
       type: 'state.changed';
       phase: WorkflowPhase;
@@ -44,6 +56,8 @@ export type ServerEventPayload =
       text: string;
       final: boolean;
       epoch: number;
+      /** Replace the text of the last final user bubble (late transcription of the same turn). */
+      replaceLast?: boolean;
     }
   | {
       type: 'tool.event';
@@ -105,6 +119,13 @@ export const ClientEventSchema = z.discriminatedUnion('type', [
     reason: z.string().max(64).optional(),
   }),
   z.object({ type: z.literal('set_tts'), tts: z.enum(TTS_PROVIDERS) }),
+  z.object({ type: z.literal('set_mode'), mode: z.enum(VOICE_MODES) }),
+  z.object({ type: z.literal('audio_stream_end') }),
+  z.object({
+    type: z.literal('latency_report'),
+    epoch: z.number().int().nonnegative(),
+    voiceToVoiceMs: z.number().finite().min(0).max(120_000),
+  }),
   z.object({ type: z.literal('reset') }),
   z.object({
     type: z.literal('mouse'),

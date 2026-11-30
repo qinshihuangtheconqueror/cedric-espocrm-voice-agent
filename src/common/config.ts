@@ -18,6 +18,7 @@ const RUNTIME_OVERRIDABLE_KEYS = [
   'PORT',
   'HEADLESS',
   'DEFAULT_TTS',
+  'DEFAULT_VOICE_MODE',
   'TRACES_ENABLED',
   'TRACE_DIR',
   'MAX_CONCURRENT_SESSIONS',
@@ -62,6 +63,10 @@ const EnvSchema = z.object({
   TTS_FALLBACK_MODEL: z.string().trim().default('gemini-2.5-flash-preview-tts'),
   VOICE_NAME: z.string().trim().min(1).default('Aoede'),
   DEFAULT_TTS: z.enum(['gemini', 'browser', 'none']).default('gemini'),
+  /** live = Gemini Live full-duplex audio; hybrid = turn-based (browser STT -> LLM -> TTS). */
+  DEFAULT_VOICE_MODE: z.enum(['live', 'hybrid']).default('live'),
+  LIVE_MODEL: z.string().trim().default('gemini-3.8-live'),
+  LIVE_FALLBACK_MODEL: z.string().trim().default('gemini-3.1-flash-live-preview'),
   ESPO_URL: z.string().trim().url().default('https://demo.us.espocrm.com/'),
   HEADLESS: boolFlag.default(true),
   /** Disables TLS verification in Chromium. Only for corporate proxies that re-sign TLS. */

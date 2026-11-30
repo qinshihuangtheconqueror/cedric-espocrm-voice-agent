@@ -50,6 +50,11 @@ const SAVE_CLAIM_RE =
   /\b(?:(?:i|we)(?:'ve| have)?\s+(?:just\s+|now\s+|successfully\s+)?(?:saved|created)\s+(?:the\s+|this\s+|your\s+|a\s+new\s+)?(?:contact|record)|(?:contact|record|it)\s+(?:has|have)\s+been\s+(?:successfully\s+)?(?:saved|created)|(?:contact|record)\s+(?:is|was)\s+(?:now\s+)?(?:saved|created)|(?:successfully|all)\s+saved|saved\s+successfully)\b/i;
 const NEGATED_CLAIM_RE = /\b(?:not|n't|never|yet to|before saving|without saving)\b/i;
 
+/** True when the text asserts that the contact record now exists. */
+export function claimsSaved(text: string): boolean {
+  return text.split(/(?<=[.!?])\s+/).some((s) => SAVE_CLAIM_RE.test(s) && !NEGATED_CLAIM_RE.test(s));
+}
+
 /** Rewrites a premature "it's saved" claim made before the server verified the save. */
 export function sanitizePrematureSaveClaim(text: string, phase: string): string {
   if (phase === 'VERIFIED') return text;
@@ -171,6 +176,7 @@ type TurnInput = { kind: 'text'; text: string } | { kind: 'audio'; wav: Buffer; 
  * - Nothing from a cancelled epoch reaches the user.
  */
 export class HybridVoiceEngine implements VoiceEngine {
+  readonly kind = 'hybrid' as const;
   private readonly model: ModelClient;
   private readonly cfg: EngineModelConfig;
   private readonly log: Logger;

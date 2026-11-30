@@ -587,3 +587,8 @@ select {
     grid-template-columns: 1fr;
   }
 }
+
+.msg.user.pending {
+  opacity: 0.6;
+  font-style: italic;
+}

@@ -8,8 +8,14 @@ declare global {
 }
 
 /** Must match src/core/events.ts. */
-const BINARY_FRAME = { SCREENCAST_JPEG: 0x01, WAV_TTS_OUT: 0x04 } as const;
+const BINARY_FRAME = { SCREENCAST_JPEG: 0x01, PCM_24K_OUT: 0x02, PCM_16K_IN: 0x03, WAV_TTS_OUT: 0x04 } as const;
 const WAV_HEADER_BYTES = 9;
+const PCM_HEADER_BYTES = 5;
+
+type VoiceMode = 'live' | 'hybrid';
+/** Speech this long, followed by this much quiet, marks "the user finished speaking" (for latency). */
+const SPEECH_MIN_MS = 200;
+const SPEECH_END_QUIET_MS = 250;
 
 /** Sustained speech needed before the user's voice interrupts the agent (rejects coughs/clicks). */
 const BARGE_IN_MIN_SPEECH_MS = 220;
@@ -26,6 +32,8 @@ const lobbyEl = $('lobby');
 const roomEl = $('room');
 const startBtn = $<HTMLButtonElement>('start-btn');
 const lobbyTtsSelect = $<HTMLSelectElement>('lobby-tts-select');
+const lobbyModeSelect = $<HTMLSelectElement>('lobby-mode-select');
+const modeSelect = $<HTMLSelectElement>('mode-select');
 const ttsSelect = $<HTMLSelectElement>('tts-select');
 const resetBtn = $<HTMLButtonElement>('reset-btn');
 const canvas = $<HTMLCanvasElement>('crm-canvas');
@@ -52,6 +60,24 @@ let audioCtx: AudioContext | null = null;
 let currentEpoch = 1;
 let isAgentBusy = false;
 let currentAgentEl: HTMLDivElement | null = null;
+let voiceMode: VoiceMode = (lobbyModeSelect.value as VoiceMode) || 'live';
+
+// Realtime (Gemini Live) streamed audio
+let playbackNode: AudioWorkletNode | null = null;
+let livePlaying = false;
+let liveAudioActive = false;
+/** performance.now() when the user last stopped speaking (local VAD); 0 once reported. */
+let lastSpeechEndAt = 0;
+
+/** Client-side voice-to-voice latency: user stopped speaking -> agent audio starts playing. */
+function reportAgentAudioStart(epoch: number, clipId: number) {
+  sendJson({ type: 'playback_started', epoch, clipId });
+  if (lastSpeechEndAt > 0) {
+    const voiceToVoiceMs = Math.round(performance.now() - lastSpeechEndAt);
+    lastSpeechEndAt = 0;
+    if (voiceToVoiceMs < 120_000) sendJson({ type: 'latency_report', epoch, voiceToVoiceMs });
+  }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Speech playback: one FIFO of clips per epoch, with exact "what was heard" accounting
@@ -76,7 +102,7 @@ let browserCharIdx = 0;
 let heardThisTurn: string[] = [];
 
 function isAgentSpeaking(): boolean {
-  return playingClip !== null || clipQueue.length > 0;
+  return playingClip !== null || clipQueue.length > 0 || livePlaying || liveAudioActive;
 }
 
 function sendJson(msg: Record<string, unknown>) {
@@ -112,6 +138,9 @@ function stopPlayback() {
   }
   window.speechSynthesis?.cancel();
   playingClip = null;
+  playbackNode?.port.postMessage({ type: 'flush' });
+  livePlaying = false;
+  liveAudioActive = false;
   setOrbLevel(0, false);
 }
 
@@ -144,7 +173,7 @@ async function playNext() {
   if (!clip) return;
   if (clip.epoch < currentEpoch) return playNext();
   playingClip = clip;
-  sendJson({ type: 'playback_started', epoch: clip.epoch, clipId: clip.clipId });
+  reportAgentAudioStart(clip.epoch, clip.clipId);
 
   if (clip.kind === 'browser') {
     if (!window.speechSynthesis || ttsSelect.value === 'none') return finishClip(clip);
@@ -209,6 +238,22 @@ function triggerBargeIn(reason: string) {
 async function initAudioContext() {
   if (!audioCtx) audioCtx = new AudioContext();
   if (audioCtx.state === 'suspended') await audioCtx.resume();
+  if (!playbackNode) {
+    await audioCtx.audioWorklet.addModule('/worklets/playback-processor.js');
+    playbackNode = new AudioWorkletNode(audioCtx, 'playback-processor');
+    playbackNode.connect(audioCtx.destination);
+    playbackNode.port.onmessage = (e) => {
+      if (e.data?.type === 'state') {
+        livePlaying = e.data.playing;
+        if (!livePlaying) {
+          liveAudioActive = false;
+          setOrbLevel(0, false);
+        }
+      } else if (e.data?.type === 'level') {
+        setOrbLevel(e.data.rms, true);
+      }
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -230,6 +275,63 @@ function appendToolChip(tool: string, status: string, note?: string, latencyMs?:
   chip.textContent = `${tool} [${status}]${latencyMs !== undefined ? ` (${latencyMs}ms)` : ''}${note ? ` · ${note}` : ''}`;
   transcriptFeed.appendChild(chip);
   transcriptFeed.scrollTop = transcriptFeed.scrollHeight;
+}
+
+let pendingUserEl: HTMLDivElement | null = null;
+let lastUserEl: HTMLDivElement | null = null;
+let liveAgentEl: HTMLDivElement | null = null;
+
+function renderTranscript(msg: any) {
+  if (msg.role === 'user') {
+    if (!msg.final) {
+      if (!pendingUserEl) {
+        pendingUserEl = appendMessage('user', '');
+        pendingUserEl.classList.add('pending');
+      }
+      pendingUserEl.textContent = msg.text;
+      return;
+    }
+    heardThisTurn = [];
+    if (pendingUserEl) {
+      pendingUserEl.textContent = msg.text;
+      pendingUserEl.classList.remove('pending');
+      lastUserEl = pendingUserEl;
+      pendingUserEl = null;
+    } else if (msg.replaceLast && lastUserEl) {
+      lastUserEl.textContent = msg.text;
+    } else {
+      lastUserEl = appendMessage('user', msg.text);
+    }
+    return;
+  }
+  if (msg.role === 'agent') {
+    if (!msg.final) {
+      if (!liveAgentEl) liveAgentEl = appendMessage('agent', '');
+      liveAgentEl.textContent += msg.text;
+      transcriptFeed.scrollTop = transcriptFeed.scrollHeight;
+      return;
+    }
+    lastAgentText = msg.text;
+    if (liveAgentEl) {
+      liveAgentEl.textContent = msg.text;
+      currentAgentEl = liveAgentEl;
+      liveAgentEl = null;
+    } else {
+      currentAgentEl = appendMessage('agent', msg.text);
+    }
+  }
+}
+
+function applyMode(mode: VoiceMode) {
+  voiceMode = mode;
+  modeSelect.value = mode;
+  ttsSelect.disabled = mode === 'live';
+  ttsSelect.title = mode === 'live' ? 'Realtime mode speaks with the model\'s native voice' : 'Voice output engine';
+  if (micContinuous) {
+    if (mode === 'live') stopSpeechRecognition();
+    else startSpeechRecognition();
+    updateMicStatus();
+  }
 }
 
 function renderSnapshot(snap: any) {
@@ -303,6 +405,15 @@ function handleBinary(bytes: Uint8Array) {
   if (bytes[0] === BINARY_FRAME.SCREENCAST_JPEG) {
     pendingJpeg = bytes.subarray(1);
     void pumpJpegRender();
+  } else if (bytes[0] === BINARY_FRAME.PCM_24K_OUT && bytes.length > PCM_HEADER_BYTES) {
+    const epoch = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1, false);
+    if (epoch < currentEpoch || ttsSelect.value === 'none' && voiceMode !== 'live') return;
+    if (!liveAudioActive) {
+      liveAudioActive = true;
+      reportAgentAudioStart(epoch, 0);
+    }
+    const pcm = bytes.slice(PCM_HEADER_BYTES).buffer;
+    playbackNode?.port.postMessage({ type: 'pcm', buffer: pcm, inputRate: 24000 }, [pcm]);
   } else if (bytes[0] === BINARY_FRAME.WAV_TTS_OUT && bytes.length > WAV_HEADER_BYTES) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const epoch = view.getUint32(1, false);
@@ -315,9 +426,23 @@ function handleBinary(bytes: Uint8Array) {
 
 function handleEvent(msg: any) {
   switch (msg.type) {
-    case 'session.ready':
+    case 'session.ready': {
       ttsSelect.value = lobbyTtsSelect.value;
       sendJson({ type: 'set_tts', tts: ttsSelect.value });
+      const liveOption = modeSelect.querySelector<HTMLOptionElement>('option[value="live"]');
+      if (liveOption) liveOption.disabled = !msg.liveAvailable;
+      applyMode(msg.mode);
+      const wanted = lobbyModeSelect.value as VoiceMode;
+      if (wanted !== msg.mode && (wanted !== 'live' || msg.liveAvailable)) sendJson({ type: 'set_mode', mode: wanted });
+      break;
+    }
+
+    case 'mode.changed':
+      applyMode(msg.mode);
+      appendMessage(
+        'system',
+        msg.reason ?? (msg.mode === 'live' ? 'Realtime voice on (Gemini Live, full-duplex).' : 'Turn-based voice on.')
+      );
       break;
 
     case 'state.changed':
@@ -345,14 +470,7 @@ function handleEvent(msg: any) {
       break;
 
     case 'transcript':
-      if (!msg.final) break;
-      if (msg.role === 'user') {
-        heardThisTurn = [];
-        appendMessage('user', msg.text);
-      } else if (msg.role === 'agent') {
-        lastAgentText = msg.text;
-        currentAgentEl = appendMessage('agent', msg.text);
-      }
+      renderTranscript(msg);
       break;
 
     case 'voice.clip':
@@ -366,6 +484,11 @@ function handleEvent(msg: any) {
     case 'voice.interrupted':
       currentEpoch = msg.epoch;
       isAgentBusy = false;
+      if (liveAgentEl) {
+        currentAgentEl = liveAgentEl;
+        liveAgentEl = null;
+        markCurrentAgentInterrupted();
+      }
       stopPlayback();
       appendMessage(
         'system',
@@ -437,6 +560,7 @@ let speechMs = 0;
 let quietMs = 0;
 let utteranceActive = false;
 let lastAgentText = '';
+let inSpeech = false;
 
 /** Ignores interim recognition results that are just the agent's own voice leaking into the mic. */
 function isLikelyEcho(candidate: string): boolean {
@@ -496,7 +620,17 @@ async function ensureCaptureWorklet() {
     if (!micContinuous && !pttActive) return;
     const { rms = 0, frames = 0, pcm } = event.data as { rms: number; frames: number; pcm?: ArrayBuffer };
     if (pcm) {
-      if (!recognition && (utteranceActive || pttActive)) fallbackChunks.push(new Int16Array(pcm));
+      if (voiceMode === 'live') {
+        // Realtime: stream every frame; the model's own VAD decides turns and barge-in.
+        if (ws?.readyState === WebSocket.OPEN) {
+          const frame = new Uint8Array(1 + pcm.byteLength);
+          frame[0] = BINARY_FRAME.PCM_16K_IN;
+          frame.set(new Uint8Array(pcm), 1);
+          ws.send(frame);
+        }
+      } else if (!recognition && (utteranceActive || pttActive)) {
+        fallbackChunks.push(new Int16Array(pcm));
+      }
       return;
     }
     if (frames === 0) return;
@@ -516,7 +650,15 @@ async function ensureCaptureWorklet() {
       }
     }
 
-    if ((isAgentSpeaking() || isAgentBusy) && speechMs >= BARGE_IN_MIN_SPEECH_MS) {
+    // End-of-speech timestamp, used to measure voice-to-voice latency on the client.
+    if (speechMs >= SPEECH_MIN_MS) inSpeech = true;
+    if (inSpeech && quietMs >= SPEECH_END_QUIET_MS) {
+      inSpeech = false;
+      lastSpeechEndAt = performance.now() - quietMs;
+    }
+
+    // Turn-based mode barges in locally; realtime mode leaves it to the model's VAD.
+    if (voiceMode === 'hybrid' && (isAgentSpeaking() || isAgentBusy) && speechMs >= BARGE_IN_MIN_SPEECH_MS) {
       speechMs = 0;
       triggerBargeIn('mic_vad');
     }
@@ -594,15 +736,23 @@ function updateMicUi() {
   if (!micContinuous && !pttActive) micStatusEl.textContent = 'Mic idle · Hands-Free, Hold to Talk, or type below';
 }
 
+function updateMicStatus() {
+  if (!micContinuous) return;
+  micStatusEl.textContent =
+    voiceMode === 'live'
+      ? 'Listening · realtime (Gemini Live). Just talk; interrupt any time.'
+      : recognition
+        ? 'Listening · turn-based (browser speech recognition + voice barge-in)'
+        : 'Listening · turn-based (server transcription + voice barge-in)';
+}
+
 async function enableMic() {
   try {
     await ensureCaptureWorklet();
-    const hasSpeechRec = startSpeechRecognition();
+    if (voiceMode === 'hybrid') startSpeechRecognition();
     micContinuous = true;
     updateMicUi();
-    micStatusEl.textContent = hasSpeechRec
-      ? 'Listening (browser speech recognition + voice barge-in)'
-      : 'Listening (server transcription + voice barge-in)';
+    updateMicStatus();
   } catch (err) {
     micStatusEl.textContent = `Mic error: ${(err as Error).message}`;
     micContinuous = false;
@@ -656,7 +806,13 @@ canvas.addEventListener('keyup', (ev) => {
 // ---------------------------------------------------------------------------------------------
 
 function sendUserText(text: string, reason: string) {
-  if (isAgentSpeaking() || isAgentBusy) triggerBargeIn(reason);
+  if (voiceMode === 'live') {
+    // The server interrupts a live generation itself; just stop local playback right away.
+    if (isAgentSpeaking()) stopPlayback();
+  } else if (isAgentSpeaking() || isAgentBusy) {
+    triggerBargeIn(reason);
+  }
+  lastSpeechEndAt = performance.now();
   sendJson({ type: 'text', text });
 }
 
@@ -665,6 +821,10 @@ startBtn.addEventListener('click', async () => {
   lobbyEl.classList.remove('active');
   roomEl.classList.add('active');
   connectWebSocket();
+});
+
+modeSelect.addEventListener('change', () => {
+  sendJson({ type: 'set_mode', mode: modeSelect.value });
 });
 
 ttsSelect.addEventListener('change', () => {
@@ -700,6 +860,7 @@ micBtn.addEventListener('click', async () => {
   if (micContinuous) {
     micContinuous = false;
     stopSpeechRecognition();
+    if (voiceMode === 'live') sendJson({ type: 'audio_stream_end' });
     updateMicUi();
   } else {
     await enableMic();
@@ -709,10 +870,10 @@ micBtn.addEventListener('click', async () => {
 pttBtn.addEventListener('pointerdown', async () => {
   pttActive = true;
   pttBtn.classList.add('active');
-  if (isAgentSpeaking() || isAgentBusy) triggerBargeIn('ptt_start');
+  if (voiceMode === 'hybrid' && (isAgentSpeaking() || isAgentBusy)) triggerBargeIn('ptt_start');
   await ensureCaptureWorklet();
   fallbackChunks = [];
-  if (!micContinuous) startSpeechRecognition();
+  if (!micContinuous && voiceMode === 'hybrid') startSpeechRecognition();
   micStatusEl.textContent = 'Push-to-talk active — release to send';
 });
 
@@ -721,8 +882,12 @@ const releasePtt = () => {
   pttActive = false;
   pttBtn.classList.remove('active');
   if (!micContinuous) {
-    setTimeout(() => stopSpeechRecognition(), 400);
-    if (!recognition) flushFallbackUtterance();
+    if (voiceMode === 'live') {
+      sendJson({ type: 'audio_stream_end' });
+    } else {
+      setTimeout(() => stopSpeechRecognition(), 400);
+      if (!recognition) flushFallbackUtterance();
+    }
     updateMicUi();
   }
 };

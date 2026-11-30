@@ -8,11 +8,14 @@ import { NOOP_TRACE, type TraceSink } from '../common/trace.js';
 import { ActionQueue } from '../core/actions.js';
 import {
   BINARY_FRAME,
+  MAX_MIC_FRAME_BYTES,
   parseClientEvent,
+  PCM_HEADER_BYTES,
   WAV_HEADER_BYTES,
   type ClientEvent,
   type ServerEventPayload,
   type TtsProvider,
+  type VoiceMode,
 } from '../core/events.js';
 import { invalidateConfirmation, StuckDetector } from '../core/guard.js';
 import { buildInterruptContextNote } from '../core/prompt.js';
@@ -20,6 +23,7 @@ import { createInitialSessionState, type SessionState, type TraceEntry } from '.
 import { ToolRouter, type IBrowserDriver, type ToolEvent } from '../core/tools.js';
 import type { ToolCallExecutor, VoiceEngine, VoiceEngineCallbacks } from '../voice/engine.js';
 import { HybridVoiceEngine } from '../voice/hybrid.js';
+import { LiveVoiceEngine } from '../voice/live.js';
 
 /** Minimal WebSocket surface the session needs (satisfied by `ws`, and by fakes in tests). */
 export interface SessionSocket {
@@ -37,11 +41,19 @@ export interface SessionBrowserDriver extends IBrowserDriver {
 }
 
 export interface EngineFactoryArgs {
+  mode: VoiceMode;
   getState: () => SessionState;
   executeTool: ToolCallExecutor;
   callbacks: VoiceEngineCallbacks;
   tts: TtsProvider;
   logger: Logger;
+}
+
+/** Where manual mouse / wheel / keyboard input from the canvas is delivered. */
+export interface ManualInputSink {
+  dispatchMouse(action: 'down' | 'up' | 'click', x: number, y: number, button?: 'left' | 'right'): Promise<void>;
+  dispatchWheel(deltaX: number, deltaY: number): Promise<void>;
+  dispatchKey(action: 'down' | 'up', key: string, text?: string): Promise<void>;
 }
 
 export interface SessionDeps {
@@ -52,6 +64,7 @@ export interface SessionDeps {
   metrics?: MetricsRegistry;
   idleTimeoutMs?: number;
   initialTts?: TtsProvider;
+  initialMode?: VoiceMode;
   greeting?: string | null;
   /** Debounce before re-reading the DOM after manual input on the canvas. */
   manualSyncDelayMs?: number;
@@ -59,18 +72,15 @@ export interface SessionDeps {
   inputSink?: ManualInputSink;
 }
 
-/** Where manual mouse / wheel / keyboard input from the canvas is delivered. */
-export interface ManualInputSink {
-  dispatchMouse(action: 'down' | 'up' | 'click', x: number, y: number, button?: 'left' | 'right'): Promise<void>;
-  dispatchWheel(deltaX: number, deltaY: number): Promise<void>;
-  dispatchKey(action: 'down' | 'up', key: string, text?: string): Promise<void>;
-}
-
 const WS_OPEN = 1;
 const SCREENCAST_BACKPRESSURE_BYTES = 512_000;
 const INPUT_BLOCKED_NOTICE_MS = 1500;
 const DEFAULT_GREETING =
   "Hi, I'm Cedric, your EspoCRM guide. Ask me to walk you through creating a contact, or just tell me the contact's details.";
+
+export function defaultEngineFactory(args: EngineFactoryArgs): VoiceEngine {
+  return args.mode === 'live' ? new LiveVoiceEngine(args) : new HybridVoiceEngine(args);
+}
 
 export class DemoSession {
   readonly id = crypto.randomUUID().slice(0, 8);
@@ -85,6 +95,7 @@ export class DemoSession {
   private readonly log: Logger;
   private screencast: ScreencastBridge | null = null;
   private engine: VoiceEngine | null = null;
+  private mode: VoiceMode;
   private tts: TtsProvider;
   private transcriptLog: Array<{ role: 'user' | 'agent'; text: string }> = [];
   private manualCheckTimer: NodeJS.Timeout | null = null;
@@ -105,6 +116,7 @@ export class DemoSession {
     this.trace = deps.createTrace?.(this.id) ?? NOOP_TRACE;
     this.metrics = new TurnMetricsTracker(this.id, deps.metrics ?? metricsRegistry);
     this.tts = deps.initialTts ?? envConfig.DEFAULT_TTS;
+    this.mode = deps.initialMode ?? envConfig.DEFAULT_VOICE_MODE;
     this.state = createInitialSessionState(this.id, envConfig.ESPO_URL);
     this.toolRouter = new ToolRouter(this.driver, this.state, this.queue, this.stuck, {
       onStateChange: (_s, label) => this.emitState(label),
@@ -150,7 +162,10 @@ export class DemoSession {
       latencyMs: ev.latencyMs,
       note: ev.note,
     });
-    if (ev.status === 'running') return;
+    if (ev.status === 'running') {
+      this.metrics.mark('firstModelMs');
+      return;
+    }
 
     this.metrics.addTool(ev.latencyMs ?? 0);
     this.pushTrace({
@@ -194,7 +209,7 @@ export class DemoSession {
 
   async init(): Promise<void> {
     this.emitState('Launching EspoCRM browser...');
-    this.trace.write({ kind: 'session.start', sessionId: this.id, espoUrl: envConfig.ESPO_URL });
+    this.trace.write({ kind: 'session.start', sessionId: this.id, espoUrl: envConfig.ESPO_URL, mode: this.mode });
 
     const page = await this.driver.launch();
     if (this.closed) return;
@@ -209,15 +224,22 @@ export class DemoSession {
     this.state.domSnapshot = snap;
     this.sendJson({ type: 'dom.snapshot', snapshot: snap });
 
-    this.engine = this.createEngine();
+    await this.startEngine(this.mode);
+    if (this.closed) return;
     this.ready = true;
     this.armIdleTimer();
 
-    this.sendJson({ type: 'session.ready', tts: this.tts, espoUrl: envConfig.ESPO_URL });
+    this.sendJson({
+      type: 'session.ready',
+      tts: this.tts,
+      mode: this.mode,
+      liveAvailable: Boolean(envConfig.LIVE_MODEL),
+      espoUrl: envConfig.ESPO_URL,
+    });
     this.emitState('Ready - speak or type to start');
 
     const greeting = this.deps.greeting === undefined ? DEFAULT_GREETING : this.deps.greeting;
-    if (greeting) this.engine.speakStandalone(greeting, this.state.epoch);
+    if (greeting) this.engine?.speakStandalone(greeting, this.state.epoch);
   }
 
   private async attachScreencast(page: Page): Promise<void> {
@@ -261,46 +283,81 @@ export class DemoSession {
   }
 
   // ------------------------------------------------------------------------------------------
-  // Voice engine wiring
+  // Voice engines
   // ------------------------------------------------------------------------------------------
 
-  private createEngine(): VoiceEngine {
-    const args: EngineFactoryArgs = {
-      getState: () => this.state,
-      executeTool: (id, name, toolArgs) => this.toolRouter.execute(id, name, toolArgs),
-      callbacks: this.engineCallbacks(),
-      tts: this.tts,
-      logger: this.log,
-    };
-    return this.deps.createEngine ? this.deps.createEngine(args) : new HybridVoiceEngine(args);
+  /** Starts the requested engine; a realtime engine that cannot connect falls back to turn-based. */
+  private async startEngine(mode: VoiceMode, reason?: string): Promise<void> {
+    const previous = this.engine;
+    this.engine = null;
+    await previous?.stop().catch(() => {});
+
+    const factory = this.deps.createEngine ?? defaultEngineFactory;
+    const create = (m: VoiceMode) =>
+      factory({
+        mode: m,
+        getState: () => this.state,
+        executeTool: (id, name, toolArgs) => this.toolRouter.execute(id, name, toolArgs),
+        callbacks: this.engineCallbacks(),
+        tts: this.tts,
+        logger: this.log.child({ engine: m }),
+      });
+
+    let engine = create(mode);
+    try {
+      await engine.start?.();
+      this.mode = mode;
+    } catch (err) {
+      if (mode !== 'live') throw err;
+      const why = `Realtime voice unavailable (${(err as Error).message}); using turn-based voice.`;
+      this.log.warn(why);
+      this.trace.write({ kind: 'mode.fallback', reason: (err as Error).message });
+      engine = create('hybrid');
+      await engine.start?.();
+      this.mode = 'hybrid';
+      reason = why;
+    }
+    this.engine = engine;
+    if (this.transcriptLog.length) engine.seedTranscript(this.transcriptLog);
+    if (this.ready || previous) this.sendJson({ type: 'mode.changed', mode: this.mode, reason });
   }
 
-  private recordUserText(text: string): void {
-    this.transcriptLog.push({ role: 'user', text });
-    this.pushTrace({ kind: 'user', name: 'user', detail: text, ok: true });
-    this.trace.write({ kind: 'user', turnId: this.metrics.active?.turnId, text });
-    this.sendJson({ type: 'transcript', role: 'user', text, final: true, epoch: this.state.epoch });
+  private recordUserText(text: string, replaceLast = false): void {
+    if (!replaceLast) {
+      this.transcriptLog.push({ role: 'user', text });
+      this.pushTrace({ kind: 'user', name: 'user', detail: text, ok: true });
+    } else if (this.transcriptLog.at(-1)?.role === 'user') {
+      this.transcriptLog[this.transcriptLog.length - 1].text = text;
+    }
+    this.trace.write({ kind: 'user', turnId: this.metrics.active?.turnId, text, replaceLast });
+    this.sendJson({ type: 'transcript', role: 'user', text, final: true, epoch: this.state.epoch, replaceLast });
   }
 
   private engineCallbacks(): VoiceEngineCallbacks {
+    let userTurnHasText = false;
     return {
       onUserTurnStart: ({ kind, transcript }, epoch) => {
-        // The single place where a user turn begins: ordered with the engine's turn queue, so a
-        // second message can never overwrite the transcript a running turn is being judged on.
+        // The single place where a user turn begins: ordered before any tool of that turn, so the
+        // save gate always judges the words of the turn it is acting in.
         this.stuck.resetTurn();
         this.state.userTurnSeq += 1;
         this.state.lastUserTranscript = transcript ?? '';
         const turnId = `${this.id}-t${this.state.userTurnSeq}`;
         this.turnLog = this.log.child({ turnId });
         this.metrics.start(turnId, kind, epoch);
-        this.trace.write({ kind: 'turn.start', turnId, input: kind, epoch, phase: this.state.phase });
+        this.trace.write({ kind: 'turn.start', turnId, input: kind, epoch, phase: this.state.phase, mode: this.mode });
+        userTurnHasText = Boolean(transcript);
         if (transcript) this.recordUserText(transcript);
-        this.emitState(kind === 'audio' ? 'Processing speech...' : 'Thinking...');
+        this.emitState(kind === 'audio' && !transcript ? 'Processing speech...' : 'Thinking...');
       },
       onUserTranscript: (text) => {
         this.state.lastUserTranscript = text;
         this.metrics.mark('sttMs');
-        this.recordUserText(text);
+        this.recordUserText(text, userTurnHasText);
+        userTurnHasText = true;
+      },
+      onUserPartial: (text) => {
+        this.sendJson({ type: 'transcript', role: 'user', text, final: false, epoch: this.state.epoch });
       },
       onAgentText: (text, epoch) => {
         if (epoch !== this.state.epoch) return;
@@ -311,6 +368,11 @@ export class DemoSession {
         this.trace.write({ kind: 'agent', turnId: this.metrics.active?.turnId, text });
         this.sendJson({ type: 'transcript', role: 'agent', text, final: true, epoch });
       },
+      onAgentPartial: (delta, epoch) => {
+        if (epoch !== this.state.epoch) return;
+        this.metrics.mark('firstAgentTextMs');
+        this.sendJson({ type: 'transcript', role: 'agent', text: delta, final: false, epoch });
+      },
       onWavClip: (text, wav, epoch, clipId) => {
         if (epoch !== this.state.epoch || this.closed || this.ws.readyState !== WS_OPEN) return;
         this.sendJson({ type: 'voice.clip', text, epoch, clipId });
@@ -320,6 +382,16 @@ export class DemoSession {
         packet.writeUInt32BE(clipId >>> 0, 5);
         wav.copy(packet, WAV_HEADER_BYTES);
         this.ws.send(packet);
+        this.metrics.mark('firstAudioSentMs');
+      },
+      onAudioChunk: (pcm, epoch) => {
+        if (epoch !== this.state.epoch || this.closed || this.ws.readyState !== WS_OPEN) return;
+        const packet = Buffer.allocUnsafe(PCM_HEADER_BYTES + pcm.length);
+        packet[0] = BINARY_FRAME.PCM_24K_OUT;
+        packet.writeUInt32BE(epoch >>> 0, 1);
+        pcm.copy(packet, PCM_HEADER_BYTES);
+        this.ws.send(packet);
+        this.metrics.mark('firstModelMs');
         this.metrics.mark('firstAudioSentMs');
       },
       onBrowserSpeak: (text, epoch, clipId) => {
@@ -337,6 +409,28 @@ export class DemoSession {
         if (!info.ok) {
           this.turnLog.warn('Model call failed', { ...info });
           this.pushTrace({ kind: 'model', name: `${info.kind}:${info.model}`, detail: info.error || 'failed', latencyMs: info.latencyMs, ok: false });
+        }
+      },
+      onServerInterrupted: (heard) => {
+        void this.handleInterruptionSerialized(heard, 'live_vad');
+      },
+      onToolCallsCancelled: (ids) => {
+        this.queue.cancelCallIds(ids);
+        this.trace.write({ kind: 'tool.cancelled_by_model', ids });
+      },
+      onPolicyViolation: (code, detail) => {
+        this.turnLog.warn('Agent speech violated a policy; correcting', { code });
+        this.pushTrace({ kind: 'guard', name: code, detail, ok: false });
+        this.trace.write({ kind: 'policy_violation', code, detail });
+      },
+      onFatal: (reason) => {
+        this.log.error('Voice engine failed', { reason });
+        if (this.mode === 'live' && !this.closed) {
+          void this.startEngine('hybrid', `${reason}; switched to turn-based voice.`).catch((err) =>
+            this.sendJson({ type: 'error', code: 'VOICE_FATAL', message: (err as Error).message })
+          );
+        } else {
+          this.sendJson({ type: 'error', code: 'VOICE_FATAL', message: reason });
         }
       },
       onTurnEnd: (epoch) => {
@@ -378,7 +472,7 @@ export class DemoSession {
   private async handleInterruption(spokenSoFar: string | undefined, source: string): Promise<void> {
     // Was the agent still working on its turn? If it had finished and only audio playback was
     // cut, the save question it asked remains valid (the values are still hash-bound).
-    const agentWasWorking = Boolean(this.engine?.isTurnActive());
+    const agentWasWorking = source === 'live_vad' || Boolean(this.engine?.isTurnActive());
 
     const droppedQueued = this.queue.interrupt();
     const newEpoch = this.queue.getEpoch();
@@ -420,12 +514,12 @@ export class DemoSession {
 
   async handleRawMessage(raw: Buffer | string, isBinary: boolean): Promise<void> {
     if (this.closed) return;
-    this.armIdleTimer();
 
     if (isBinary) {
-      this.sendJson({ type: 'error', code: 'BAD_EVENT', message: 'Binary client frames are not supported.' });
+      this.handleBinary(Buffer.isBuffer(raw) ? raw : Buffer.from(raw));
       return;
     }
+    this.armIdleTimer();
 
     const parsed = parseClientEvent(raw.toString());
     if (!parsed.ok) {
@@ -436,13 +530,24 @@ export class DemoSession {
     const ev = parsed.event;
 
     if (!this.ready || !this.engine) {
-      if (ev.type !== 'interrupt' && ev.type !== 'playback_started') {
+      if (ev.type !== 'interrupt' && ev.type !== 'playback_started' && ev.type !== 'latency_report') {
         this.sendJson({ type: 'error', code: 'NOT_READY', message: 'The browser session is still starting.' });
       }
       return;
     }
 
     await this.dispatch(ev, this.engine);
+  }
+
+  /** Microphone frames for the realtime engine: [0x03][PCM s16le 16 kHz mono]. */
+  private handleBinary(buf: Buffer): void {
+    const payloadBytes = buf.length - 1;
+    if (buf[0] !== BINARY_FRAME.PCM_16K_IN || payloadBytes <= 0 || payloadBytes % 2 !== 0 || payloadBytes > MAX_MIC_FRAME_BYTES) {
+      this.sendJson({ type: 'error', code: 'BAD_EVENT', message: 'Invalid binary frame.' });
+      return;
+    }
+    if (!this.ready || !this.engine?.pushAudio) return;
+    this.engine.pushAudio(buf.subarray(1));
   }
 
   private async dispatch(ev: ClientEvent, engine: VoiceEngine): Promise<void> {
@@ -461,10 +566,21 @@ export class DemoSession {
         return;
       }
 
+      case 'audio_stream_end':
+        engine.endAudio?.();
+        return;
+
       case 'set_tts':
         this.tts = ev.tts;
         engine.setTtsProvider(ev.tts);
         this.sendJson({ type: 'tts.changed', tts: ev.tts });
+        return;
+
+      case 'set_mode':
+        if (ev.mode !== this.mode) {
+          await this.handleInterruptionSerialized(undefined, 'mode_switch');
+          await this.startEngine(ev.mode);
+        }
         return;
 
       case 'reset':
@@ -492,6 +608,11 @@ export class DemoSession {
 
       case 'playback_started':
         this.metrics.mark('playbackStartMs', ev.epoch);
+        return;
+
+      case 'latency_report':
+        this.metrics.record('voiceToVoiceMs', ev.voiceToVoiceMs, ev.epoch);
+        this.trace.write({ kind: 'latency_report', voiceToVoiceMs: ev.voiceToVoiceMs, epoch: ev.epoch });
         return;
     }
   }
@@ -551,8 +672,11 @@ export class DemoSession {
     }, this.deps.manualSyncDelayMs ?? 350);
   }
 
-  /** Test hook. */
+  /** Test hooks. */
   getStateForTest(): SessionState {
     return this.state;
+  }
+  getModeForTest(): VoiceMode {
+    return this.mode;
   }
 }

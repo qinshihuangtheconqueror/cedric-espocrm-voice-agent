@@ -4,6 +4,8 @@
  * the audio utterance). Client-reported playback start therefore also includes one network hop.
  */
 export const LATENCY_STAGES = [
+  /** Client-measured: end of the user's speech (local VAD) -> first agent audio audible. */
+  'voiceToVoiceMs',
   'sttMs',
   'firstModelMs',
   'firstAgentTextMs',
@@ -123,6 +125,13 @@ export class TurnMetricsTracker {
     const turn = epoch !== undefined ? this.byEpoch.get(epoch) ?? null : this.current;
     if (!turn || turn.stages[stage] !== undefined) return;
     turn.stages[stage] = this.now() - turn.startedAt;
+  }
+
+  /** Records a value measured elsewhere (e.g. by the client) for the turn of that epoch. */
+  record(stage: LatencyStage, valueMs: number, epoch?: number): void {
+    const turn = epoch !== undefined ? this.byEpoch.get(epoch) ?? this.current : this.current;
+    if (!turn || turn.stages[stage] !== undefined) return;
+    turn.stages[stage] = Math.round(valueMs);
   }
 
   addModelCall(promptTokens = 0, outputTokens = 0): void {

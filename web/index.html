@@ -37,7 +37,14 @@
 
         <div class="lobby-controls">
           <label class="select-label">
-            <span>Voice Output</span>
+            <span>Voice Engine</span>
+            <select id="lobby-mode-select">
+              <option value="live" selected>Realtime · Gemini Live (full-duplex)</option>
+              <option value="hybrid">Turn-based · lower cost</option>
+            </select>
+          </label>
+          <label class="select-label">
+            <span>Voice Output (turn-based)</span>
             <select id="lobby-tts-select">
               <option value="gemini" selected>Gemini Studio Voice (Aoede · Natural)</option>
               <option value="browser">Browser Instant Voice (Low Latency)</option>
@@ -85,6 +92,10 @@
             </div>
           </div>
           <div class="header-actions">
+            <select id="mode-select" title="Voice engine">
+              <option value="live">Realtime</option>
+              <option value="hybrid">Turn-based</option>
+            </select>
             <select id="tts-select" title="Voice output engine">
               <option value="gemini">Gemini Aoede</option>
               <option value="browser">Browser TTS</option>
