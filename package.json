@@ -25,7 +25,8 @@
     "probe:gemini": "tsx scripts/probe-gemini.ts",
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
     "test:e2e:voice": "tsx scripts/e2e-voice-test.ts",
-    "probe:live": "tsx scripts/probe-live.ts"
+    "probe:live": "tsx scripts/probe-live.ts",
+    "test:conversations": "tsx scripts/conversation-suite.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
