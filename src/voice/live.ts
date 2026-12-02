@@ -103,6 +103,13 @@ interface Exchange {
   toolResponses: number;
   /** Tool responses were sent and the model has not spoken since: it owes a follow-up. */
   awaitingFollowUp: boolean;
+  /**
+   * The model's turnComplete for this exchange was already consumed while it still owed a reply to
+   * tool results. Gemini Live may then send the spoken follow-up with only a generationComplete.
+   */
+  turnCompleteSeen: boolean;
+  /** Duration of the agent audio sent for this exchange. */
+  audioMs: number;
   /** When the agent's first audio/text of this exchange arrived (0 = not yet). */
   outputStartedAt: number;
   /** Speech the user overlapped with the agent's previous answer (context only, never consent). */
@@ -117,6 +124,8 @@ const freshExchange = (): Exchange => ({
   hadOutput: false,
   toolResponses: 0,
   awaitingFollowUp: false,
+  turnCompleteSeen: false,
+  audioMs: 0,
   outputStartedAt: 0,
   overheard: '',
 });
@@ -126,6 +135,8 @@ const freshExchange = (): Exchange => ({
  * (a barge-in). Transcript chunks without such energy are the late tail of the turn being answered.
  */
 const BARGE_IN_GRACE_MS = 250;
+/** Network and jitter-buffer delay between sending agent audio and the client playing it. */
+const PLAYBACK_SLACK_MS = 400;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -172,6 +183,14 @@ export class LiveVoiceEngine implements VoiceEngine {
   private turnCompleteDeferred = false;
   /** Gemini sends a turnComplete for the generation it just interrupted; it closes nothing new. */
   private swallowNextTurnComplete = false;
+  /**
+   * The last exchange was closed by generationComplete, so Gemini still considers that generation
+   * open: its late turnComplete, or the `interrupted` it sends when the next input arrives, belongs
+   * to an answer that already ended and must not cancel or close the new exchange.
+   */
+  private staleGenerationOpen = false;
+  /** Estimated end of client playback of the answer that generationComplete closed. */
+  private closedAnswerPlaybackEndsAt = 0;
   /** Did the user speak or type since the last exchange ended? Only then can a new turn start. */
   private userInputSinceTurnEnd = false;
   private lastUserVoiceAt = 0;
@@ -310,6 +329,7 @@ export class LiveVoiceEngine implements VoiceEngine {
     this.carryUserText = '';
     this.swallowNextTurnComplete = false;
     this.turnCompleteDeferred = false;
+    this.staleGenerationOpen = false;
     this.dropOutput = false;
 
     while (this.reconnects < this.cfg.maxReconnects && !this.closed) {
@@ -470,7 +490,22 @@ export class LiveVoiceEngine implements VoiceEngine {
           }
         });
     }
+    if (sc?.generationComplete) this.onGenerationComplete();
     if (sc?.turnComplete) this.onTurnComplete();
+  }
+
+  /**
+   * Seen on the live API: tool call -> turnComplete -> tool response -> spoken follow-up ->
+   * generationComplete, and no second turnComplete. Without closing here the turn stays "active"
+   * forever, so the user's next words are treated as a barge-in and cancel the save question.
+   */
+  private onGenerationComplete(): void {
+    const ex = this.ex;
+    if (!ex.turnCompleteSeen || !ex.hadOutput || ex.awaitingFollowUp) return;
+    if (this.toolsRunning > 0 || this.dropOutput) return;
+    this.closedAnswerPlaybackEndsAt = ex.outputStartedAt + ex.audioMs + PLAYBACK_SLACK_MS;
+    this.finishExchange();
+    this.staleGenerationOpen = true;
   }
 
   private onUserSpeech(text: string): void {
@@ -520,6 +555,8 @@ export class LiveVoiceEngine implements VoiceEngine {
   }
 
   private beginOutput(): void {
+    // Output of a new generation: any marker of the previous one would have arrived by now.
+    this.staleGenerationOpen = false;
     this.commitUserTurn();
     this.generationOpen = true;
   }
@@ -529,6 +566,7 @@ export class LiveVoiceEngine implements VoiceEngine {
     this.beginOutput();
     this.markOutputStarted();
     this.clearFollowUpWait();
+    this.ex.audioMs += (pcm.length / 2 / LIVE_AUDIO_OUT_RATE) * 1000;
     this.cb.onAudioChunk?.(pcm, this.currentEpoch, LIVE_AUDIO_OUT_RATE);
   }
 
@@ -549,6 +587,16 @@ export class LiveVoiceEngine implements VoiceEngine {
   }
 
   private onInterrupted(): void {
+    if (this.staleGenerationOpen && !this.ex.hadOutput) {
+      // Gemini "interrupts" the answer that already finished because the user spoke or typed next.
+      // Nothing the user was hearing is cut, and the new exchange (with its words) stays as it is.
+      this.staleGenerationOpen = false;
+      this.swallowNextTurnComplete = true;
+      // If its audio is still playing, the user talked over it: stop playback, keep what it asked.
+      if (Date.now() < this.closedAnswerPlaybackEndsAt) this.cb.onServerInterrupted?.('', { answerFinished: true });
+      return;
+    }
+    this.staleGenerationOpen = false;
     const heard = this.ex.agentText.trim();
     const wasDropping = this.dropOutput;
     this.dropOutput = false;
@@ -565,6 +613,11 @@ export class LiveVoiceEngine implements VoiceEngine {
   }
 
   private onTurnComplete(): void {
+    if (this.staleGenerationOpen && !this.ex.hadOutput && this.ex.toolResponses === 0) {
+      // The turnComplete of the generation that generationComplete already closed.
+      this.staleGenerationOpen = false;
+      return;
+    }
     if (this.swallowNextTurnComplete && !this.ex.hadOutput && this.ex.toolResponses === 0) {
       // Closing marker of the interrupted generation: the barge-in exchange is still open.
       this.swallowNextTurnComplete = false;
@@ -585,6 +638,7 @@ export class LiveVoiceEngine implements VoiceEngine {
     // The model owes a reply to tool results (some models end the tool-call turn first and speak
     // in a follow-up generation). Keep the exchange open; close it if the reply never comes.
     if (this.ex.awaitingFollowUp) {
+      this.ex.turnCompleteSeen = true;
       if (!this.followUpTimer) {
         this.followUpTimer = setTimeout(() => {
           this.followUpTimer = null;

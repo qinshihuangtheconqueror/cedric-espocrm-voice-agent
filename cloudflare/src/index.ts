@@ -38,9 +38,14 @@ export class AgentContainer extends DurableObject<Env> {
 
   private async startAndWait(publicOrigin: string): Promise<void> {
     const container = this.ctx.container!;
+    const image = container.images.base;
+    // A deploy does not restart a running container: replace one that still runs an older image.
+    // (inspect() reports an empty image while a container is starting.)
+    const info = container.running ? await container.inspect() : null;
+    if (info && info.image !== '' && info.image !== image) await container.destroy();
     if (!container.running) {
       container.start({
-        image: container.images.base,
+        image,
         // Chromium needs headroom: ~450 MB per session x MAX_CONCURRENT_SESSIONS plus Node.
         instance: { vcpu: 1, memoryMib: 3072, diskMb: 8000 },
         enableInternet: true, // EspoCRM demo + Gemini

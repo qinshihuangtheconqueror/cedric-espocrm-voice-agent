@@ -431,10 +431,10 @@ export class DemoSession {
           this.pushTrace({ kind: 'model', name: `${info.kind}:${info.model}`, detail: info.error || 'failed', latencyMs: info.latencyMs, ok: false });
         }
       },
-      onServerInterrupted: (heard) => {
+      onServerInterrupted: (heard, opts) => {
         // Synchronous: the epoch bump and gate invalidation must land before the next Live message
         // (the barge-in turn's own tool calls) is processed.
-        void this.handleInterruptionSerialized(heard, 'live_vad');
+        void this.handleInterruptionSerialized(heard, opts?.answerFinished ? 'live_vad_after_answer' : 'live_vad');
       },
       onToolCallsCancelled: (ids) => {
         this.queue.cancelCallIds(ids);
@@ -532,7 +532,7 @@ export class DemoSession {
     const droppedQueued = this.queue.interrupt();
     const newEpoch = this.queue.getEpoch();
     this.state.epoch = newEpoch;
-    const droppedPlanned = this.engine?.cancelOutput(newEpoch, { serverDetected: source === 'live_vad' }) ?? [];
+    const droppedPlanned = this.engine?.cancelOutput(newEpoch, { serverDetected: source.startsWith('live_vad') }) ?? [];
     const droppedActions = [...droppedQueued, ...droppedPlanned];
     this.state.droppedActions = droppedActions;
     this.metrics.markInterrupted();

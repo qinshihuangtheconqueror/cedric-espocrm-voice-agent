@@ -51,4 +51,4 @@ echo -n "$GEMINI_API_KEY" | npx wrangler secret put GEMINI_API_KEY
 4. Mention in the submission that headphones give the best hands-free experience, and that the text box works too.
 5. Never commit `.env`; give the host the key as a secret.
 
-The Docker image has been written but **not yet built here** (no Docker daemon on the development machine); build it once before relying on it.
+The Docker image has been built and run locally (health, UI, worklets and a real browser session checked) and is the image the Cloudflare deployment runs.

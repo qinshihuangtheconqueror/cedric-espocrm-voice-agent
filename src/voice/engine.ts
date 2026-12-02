@@ -46,7 +46,11 @@ export interface VoiceEngineCallbacks {
   /** Live caption of what the agent is saying. */
   onAgentPartial?: (delta: string, epoch: number) => void;
   /** The model's own voice-activity detection heard the user over the agent. */
-  onServerInterrupted?: (agentTextSoFar: string) => void;
+  /**
+   * `answerFinished`: the model had already finished that answer (only its audio was still playing
+   * on the client), so no work was cut short and a question it asked stays asked.
+   */
+  onServerInterrupted?: (agentTextSoFar: string, opts?: { answerFinished?: boolean }) => void;
   /** The model cancelled tool calls it had requested (because the user interrupted). */
   onToolCallsCancelled?: (ids: string[]) => void;
   /** A server-side check caught the agent saying something the screen does not support. */

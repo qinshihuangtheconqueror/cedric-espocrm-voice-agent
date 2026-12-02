@@ -3,6 +3,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-30",
   "observability": { "enabled": true },
+  // Static files (the technical notes PDF) are served by Cloudflare directly, without waking the container.
+  "assets": { "directory": "./public" },
   "containers": [
     {
       "class_name": "AgentContainer",

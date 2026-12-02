@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cedric × EspoCRM voice agent: technical notes</title>
+<style>
+  @page { size: A4; margin: 13mm 15mm 13mm 15mm; }
+  :root { --ink:#1b1f27; --muted:#5b6472; --line:#dfe3ea; --accent:#e4572e; --soft:#f5f7fa; --code:#f0f2f6; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif; color: var(--ink); font-size: 9.6pt; line-height: 1.42; margin: 0; }
+  h1 { font-size: 19pt; margin: 0 0 2pt; letter-spacing: -0.2pt; }
+  h2 { font-size: 12.5pt; margin: 15pt 0 5pt; padding-bottom: 3pt; border-bottom: 1.5pt solid var(--accent); break-after: avoid; }
+  h3 { font-size: 10.5pt; margin: 9pt 0 3pt; break-after: avoid; }
+  p { margin: 0 0 6pt; }
+  ul, ol { margin: 0 0 6pt; padding-left: 15pt; }
+  li { margin: 0 0 2.5pt; }
+  code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 8.8pt; background: var(--code); padding: 0 2.5pt; border-radius: 2pt; }
+  .sub { color: var(--muted); font-size: 10.5pt; margin-bottom: 8pt; }
+  .links { display: grid; grid-template-columns: auto 1fr; gap: 2pt 10pt; background: var(--soft); border: 1px solid var(--line); border-radius: 5pt; padding: 7pt 10pt; margin: 8pt 0 4pt; font-size: 9.5pt; }
+  .links b { color: var(--muted); font-weight: 600; }
+  a { color: #1f5fbf; text-decoration: none; }
+  table { width: 100%; border-collapse: collapse; margin: 3pt 0 7pt; font-size: 9pt; break-inside: avoid; }
+  th, td { text-align: left; vertical-align: top; padding: 3.5pt 5pt; border-bottom: 1px solid var(--line); }
+  th { background: var(--soft); font-weight: 600; }
+  td:first-child { white-space: nowrap; }
+  .note { border-left: 3pt solid var(--accent); background: #fff6f2; padding: 5pt 8pt; margin: 4pt 0 8pt; font-size: 9.5pt; break-inside: avoid; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10pt; }
+  .fig { margin: 5pt 0 8pt; break-inside: avoid; }
+  .fig svg { width: 100%; height: auto; display: block; }
+  .cap { color: var(--muted); font-size: 8.5pt; margin-top: 2pt; }
+  .keep { break-inside: avoid; }
+</style>
+</head>
+<body>
+
+<h1>Cedric × EspoCRM: a realtime voice agent that operates a real CRM</h1>
+<div class="sub">Technical notes: the stack, and how the agent reads and acts on the interface</div>
+
+<div class="links">
+  <b>Demo</b><a href="https://cedric-voice-agent.langcochiquy.workers.dev">https://cedric-voice-agent.langcochiquy.workers.dev</a>
+  <b>Workflow</b><span>Create a Contact on the public EspoCRM demo (<code>demo.us.espocrm.com</code>), end to end, by voice</span>
+  <b>Try</b><span>Click <i>Start Live Demo</i>, then <i>Mic</i> (allow the microphone; headphones help), and say <i>"Show me how to create a contact."</i> Typing in the text box works too. The first visit after an idle period takes 20–40 s while the browser container starts.</span>
+</div>
+
+<h2>1. What it does</h2>
+<p>You talk to the agent while watching a live view of a real Chromium browser that it drives on the EspoCRM demo. It explains the form as it navigates, fills the fields you dictate, answers questions mid-way, accepts corrections, and reads the values back before saving. Saving is a hard rule enforced by the server, not by the prompt: <b>nothing is saved until you have said a clear "yes" to a read-back of the exact values on screen</b>. After saving, it opens the record and confirms what EspoCRM stored. You can talk over it at any time; it stops, re-reads the screen and continues from what is actually there.</p>
+
+<h2>2. Stack</h2>
+<table>
+  <tr><th>Layer</th><th>Choice</th><th>Why</th></tr>
+  <tr><td>Voice</td><td>Gemini Live (<code>gemini-3.8-live</code>, fallback <code>gemini-3.1-flash-live-preview</code>): full-duplex audio, server VAD, input/output transcription, function calling on the same socket</td><td>One model handles turn-taking and barge-in; measured user-stops-speaking → agent-audio p50 ≈ 0.4 s</td></tr>
+  <tr><td>Fallback voice</td><td>Turn-based: browser SpeechRecognition or Gemini STT → Gemini tool loop → Gemini TTS (sentence-chunked)</td><td>Keys or regions without Live access; the session switches automatically and says so</td></tr>
+  <tr><td>Browser</td><td>Playwright 1.65 + Chromium; CDP screencast to the page; CDP input for the user's own clicks</td><td>Real browser, real DOM, real network responses</td></tr>
+  <tr><td>Server</td><td>Node 22, TypeScript (strict), Express 5, <code>ws</code>, zod-validated protocol</td><td>One process per deployment; one isolated browser context per session</td></tr>
+  <tr><td>Client</td><td>Vite, plain TypeScript, AudioWorklets (16 kHz mic capture, 24 kHz streaming playback)</td><td>Low-latency audio without a framework</td></tr>
+  <tr><td>Hosting</td><td>Docker image on Cloudflare Containers (1 vCPU / 3 GB), behind a Worker and a Durable Object that forwards HTTP and the WebSocket</td><td>Always-on HTTPS (required for the microphone)</td></tr>
+  <tr><td>Quality</td><td>Vitest (151 offline tests), live end-to-end scripts, per-session JSONL traces</td><td>See §7</td></tr>
+</table>
+
+<div class="fig">
+<svg viewBox="0 0 760 230" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif" font-size="11">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5b6472"/></marker></defs>
+  <!-- client -->
+  <rect x="8" y="30" width="170" height="170" rx="8" fill="#f5f7fa" stroke="#c9d0db"/>
+  <text x="93" y="50" text-anchor="middle" font-weight="700">Browser UI</text>
+  <text x="20" y="74">• live view (JPEG frames)</text>
+  <text x="20" y="94">• mic → 16 kHz PCM</text>
+  <text x="20" y="114">• speaker ← 24 kHz PCM</text>
+  <text x="20" y="134">• captions, save-gate pill</text>
+  <text x="20" y="154">• text box</text>
+  <text x="20" y="174">• clicks/keys (validated)</text>
+  <!-- ws -->
+  <line x1="180" y1="115" x2="246" y2="115" stroke="#5b6472" stroke-width="1.5" marker-end="url(#a)" marker-start="url(#a)"/>
+  <text x="213" y="106" text-anchor="middle" font-size="10" fill="#5b6472">WebSocket</text>
+  <!-- server -->
+  <rect x="248" y="8" width="300" height="214" rx="8" fill="#fff" stroke="#c9d0db"/>
+  <text x="398" y="27" text-anchor="middle" font-weight="700">Node server: one DemoSession per user</text>
+  <rect x="262" y="38" width="272" height="30" rx="5" fill="#eef4ff" stroke="#9db7e6"/>
+  <text x="398" y="57" text-anchor="middle">Voice engine: Gemini Live  |  turn-based fallback</text>
+  <rect x="262" y="76" width="272" height="44" rx="5" fill="#fff6f2" stroke="#e4572e"/>
+  <text x="398" y="94" text-anchor="middle" font-weight="600">ToolRouter: zod args · policy · SAVE GATE</text>
+  <text x="398" y="111" text-anchor="middle" font-size="10">14 typed tools; every result carries a fresh screen snapshot</text>
+  <rect x="262" y="128" width="272" height="26" rx="5" fill="#f5f7fa" stroke="#c9d0db"/>
+  <text x="398" y="145" text-anchor="middle">ActionQueue: single writer to the browser, epochs</text>
+  <rect x="262" y="162" width="272" height="26" rx="5" fill="#f5f7fa" stroke="#c9d0db"/>
+  <text x="398" y="179" text-anchor="middle">EspoBrowserDriver (Playwright): act · read back · verify</text>
+  <text x="398" y="208" text-anchor="middle" font-size="10" fill="#5b6472">traces (JSONL + failure screenshots) · latency metrics</text>
+  <!-- right -->
+  <line x1="550" y1="53" x2="610" y2="53" stroke="#5b6472" stroke-width="1.5" marker-end="url(#a)" marker-start="url(#a)"/>
+  <rect x="612" y="30" width="140" height="46" rx="8" fill="#eef4ff" stroke="#9db7e6"/>
+  <text x="682" y="50" text-anchor="middle" font-weight="700">Gemini Live API</text>
+  <text x="682" y="66" text-anchor="middle" font-size="10">audio in/out · tool calls</text>
+  <line x1="550" y1="175" x2="610" y2="175" stroke="#5b6472" stroke-width="1.5" marker-end="url(#a)" marker-start="url(#a)"/>
+  <rect x="612" y="140" width="140" height="70" rx="8" fill="#f5f7fa" stroke="#c9d0db"/>
+  <text x="682" y="160" text-anchor="middle" font-weight="700">Chromium</text>
+  <text x="682" y="176" text-anchor="middle" font-size="10">EspoCRM demo (DOM,</text>
+  <text x="682" y="190" text-anchor="middle" font-size="10">ARIA tree, /api/v1)</text>
+  <text x="682" y="204" text-anchor="middle" font-size="10">+ CDP screencast</text>
+</svg>
+<div class="cap">Figure 1. The model decides what to do; the server decides whether it is allowed and checks whether it happened.</div>
+</div>
+
+<h2>3. How the agent reads the interface</h2>
+<p>The model never looks at pixels. It works from text the server extracts from the page, and the server checks every action against the page itself. There are three sources, each used for what it is reliable at.</p>
+
+<h3>3.1 A structured screen snapshot (the workflow)</h3>
+<ul>
+  <li><b>Where am I:</b> the route is classified from the URL hash (<code>#Contact</code>, <code>#Contact/create</code>, <code>#Contact/view/&lt;id&gt;</code>) plus whether the login form is visible.</li>
+  <li><b>What is in the form:</b> on the Create Contact form, the server reads every field's current value from the DOM through EspoCRM's stable <code>data-name</code> attributes (not localized labels or generated class names): salutation, first and last name, email, phone, linked account, address, description. It also reads validation messages, missing required fields and whether a duplicate warning dialog is open.</li>
+  <li><b>What was saved:</b> on a record page, it reads the record id from the URL and the name, email, phone and account that EspoCRM displays.</li>
+  <li>This snapshot is attached to <b>every tool result</b>, so the model always answers from the screen as it is now, not from what it believes it typed.</li>
+</ul>
+
+<h3>3.2 The accessibility tree (everything else)</h3>
+<p>For requests outside the workflow ("show me the accounts", "search contacts for Smith") the agent calls <code>observe_page</code>, which returns the page as a screen reader sees it: Playwright's ARIA snapshot reduced to elements with a role, an accessible name and a short reference. EspoCRM's navigation is icon-only (empty accessible names), so links are named from their targets. The agent then acts with <code>click_element</code> / <code>type_into</code> by reference, and each action is checked for a visible change.</p>
+
+<h3>3.3 Network responses (the truth about writes)</h3>
+<p>Whether a save happened is decided from EspoCRM's own <code>POST /api/v1/Contact</code> response, never from a UI message: created (with the new id), 409 duplicate (with the ids of the existing records), validation error, rejected, or <i>unknown</i> (5xx or no response). An unknown outcome is reconciled with a background lookup before any retry, because EspoCRM has no idempotency key and a blind retry could create a second record.</p>
+
+<div class="note">The user sees the same browser the agent drives: a CDP screencast streams JPEG frames to the page, and an overlay injected into every EspoCRM document highlights the element the agent is about to use, with a short label ("Setting lastName"). The user can also click and type on that view: input is forwarded through the same single-writer queue (and refused, with a notice, while the agent is acting). If it changes the form or the page, the server re-reads the screen, withdraws any pending save question and tells the model what changed.</div>
+
+<h2 style="break-before: page">4. How the agent acts on the interface</h2>
+<div class="two">
+<div>
+<h3>Workflow tools (write path)</h3>
+<p><code>open_contacts_list</code>, <code>open_create_contact_form</code>, <code>highlight_and_explain_field</code>, <code>fill_contact_field</code>, <code>clear_contact_field</code>, <code>read_screen_state</code>, <code>request_save_confirmation</code>, <code>confirm_contact_details</code>, <code>save_contact</code>, <code>open_saved_contact</code>, <code>reset_workflow</code>.</p>
+<ul>
+  <li>Arguments are validated with zod; a bad call is returned to the model as a typed error.</li>
+  <li>Typing is real keystrokes into the real field, followed by a <b>read-back</b>: the step succeeds only if the field now holds the intended value.</li>
+  <li>The account field uses EspoCRM's autocomplete and links a company only on an exact match (or one unambiguous prefix match); otherwise the agent lists the candidates and asks.</li>
+</ul>
+</div>
+<div>
+<h3>Generic tools (read and navigate only)</h3>
+<p><code>observe_page</code>, <code>click_element</code>, <code>type_into</code>.</p>
+<ul>
+  <li>A deny policy refuses anything that saves, deletes, sends or confirms, and refuses typing into the Create Contact form, so they cannot route around the save gate.</li>
+  <li>Text read from the shared public CRM reaches the model as capped, control-stripped data, never as instructions.</li>
+</ul>
+<h3>One writer at a time</h3>
+<p>All browser actions go through an <b>ActionQueue</b> with epochs. An interruption bumps the epoch: the step already running finishes (a half-typed field is worse than a finished one), queued steps are cancelled, and the screen is re-read before the agent answers.</p>
+</div>
+</div>
+
+<h3 class="keep">The save gate</h3>
+<p class="keep"><code>save_contact</code> clicks Save only if all of these hold, checked against a DOM snapshot taken inside the action queue:</p>
+<table>
+  <tr><th>#</th><th>Condition</th><th>Prevents</th></tr>
+  <tr><td>1</td><td>The agent read back the values on screen and asked "Shall I save this contact?" (recorded by the server)</td><td>Saving something the user never heard</td></tr>
+  <tr><td>2</td><td>The user's yes comes in the very next turn</td><td>An "okay" that answered a different question</td></tr>
+  <tr><td>3</td><td>The values on screen still hash to what was read back</td><td>Edits by the agent, the user or the page after the read-back</td></tr>
+  <tr><td>4</td><td>Nothing changed the form after the user last spoke</td><td>A "yes" in the same turn as a change</td></tr>
+  <tr><td>5</td><td>The words are an unambiguous yes (no question, negation or correction) from a known transcript</td><td>"Yes, but change the email"; untranscribed audio</td></tr>
+  <tr><td>6</td><td>No interruption since the confirmation</td><td>Talking over the agent after confirming</td></tr>
+</table>
+
+<h2>5. Conversation behaviour</h2>
+<ul>
+  <li><b>Guiding:</b> the agent says what it is about to do, then does it on screen (highlight, click, type), then reports what the page shows.</li>
+  <li><b>Interruptions:</b> barge-in is detected by Gemini's VAD (measured 0.30–0.35 s after the user starts talking). The server cancels queued actions and any confirmation already given, keeps the pending save question only if the agent had finished speaking it or the user had already heard the full read-back, re-reads the screen, and tells the model what was cut and what the screen now shows.</li>
+  <li><b>Clarification:</b> unsupported requests are answered from the form's real schema (e.g. "this form has no Job Title field"); ambiguous account names produce a list of candidates; a "maybe" never counts as consent.</li>
+  <li><b>No early success:</b> a reply that claims the contact was saved while the server has not verified a save makes the agent correct itself, and the violation is traced.</li>
+  <li><b>Realtime details that matter for consent:</b> speech arrives as audio before its transcript, so consent tools wait until the user's words have settled; speech said over an answer that was not interrupted is kept as context, never as consent.</li>
+</ul>
+
+<h2>6. Tracing failures to their cause</h2>
+<p>Every session writes a JSONL trace: user turns, every model call and realtime event, every tool call (arguments, status, latency, route and field values after), interruptions (what was cancelled, what the user had heard, whether the save question survived) and every save-gate decision, plus a screenshot whenever a browser step fails. Tool statuses are typed so a failure points at a layer: <code>invalid_args</code> (model), <code>blocked</code> (policy or gate), <code>no_match</code> / <code>ambiguous_match</code> (user input), <code>verification_failed</code> (browser acted, page disagrees), <code>browser_error</code>, <code>validation_error</code> / <code>duplicate_warning</code> (EspoCRM refused), <code>save_outcome_unknown</code>.</p>
+<div class="note"><b>Example, found during the final check of the deployed demo.</b> After a correction, the user's "Yes, save it" was refused three times. The trace showed why: Gemini Live ended its spoken reply after a tool call with <code>generationComplete</code> but no <code>turnComplete</code>, so the engine kept the agent's turn open; the user's next words were therefore handled as an interruption, which by design withdraws the pending save question. The fix closes the turn on <code>generationComplete</code> once the tool turn's <code>turnComplete</code> has been consumed, and treats Gemini's <code>interrupted</code> for an answer that already ended as a playback cut, not a barge-in. Regression tests replay the recorded event sequence and were checked to fail without the fix.</div>
+<p>Earlier examples: a 25 s tool failure whose screenshot showed the shared demo had logged the session out (login retry added); users cut off between sentences by an aggressive end-of-speech setting (model default end-of-turn, high start sensitivity).</p>
+
+<h2>7. Verification</h2>
+<table>
+  <tr><th>Check</th><th>What it proves</th></tr>
+  <tr><td>151 offline tests</td><td>Every save-gate rule; idempotent save under unknown outcomes, failed lookups and duplicates; the realtime engine against a fake Live server (late transcripts vs barge-in, consent settling, reconnects, stale turn markers); the full session over a fake socket and fake EspoCRM</td></tr>
+  <tr><td>Real-speech voice E2E</td><td>Synthesized speech streamed as microphone audio: explore, dictate, barge in, correct, confirm and save by voice. User-stops-speaking → agent audio p50 0.36–0.45 s, p95 0.81–0.93 s</td></tr>
+  <tr><td>Adversarial conversations</td><td>Unsupported field, destructive request, save demanded without read-back, change of mind, out-of-order question, "maybe", no early "saved", happy path</td></tr>
+  <tr><td>Deployed smoke test</td><td>The three reviewer scenarios against the public URL in realtime mode, record verified and then deleted</td></tr>
+  <tr><td>Cross-review</td><td>The realtime and save paths were reviewed by two other models; 18 findings were reproduced in tests before being fixed</td></tr>
+</table>
+
+<h2>8. Limitations</h2>
+<ul>
+  <li><b>One write workflow.</b> Exploration is generic, but the only write is creating a Contact through read-back-verified tools. A second workflow (e.g. moving an Opportunity stage) would reuse the gate with its own field map.</li>
+  <li><b>Shared public demo:</b> other visitors' data, duplicate warnings and periodic logouts or resets make runs noisier; all are handled and visible in traces.</li>
+  <li><b>Speaker echo</b> can trigger a barge-in without headphones; the browser's echo cancellation is the only defence.</li>
+  <li><b>Capacity:</b> the deployment allows two concurrent sessions (each runs its own browser context) and sleeps after 10 idle minutes; there is no end-user authentication, as this is an evaluation demo.</li>
+  <li><b>Region:</b> Gemini Live is not available in every region; the container is pinned to North America, and the session falls back to turn-based voice if Live is unavailable.</li>
+</ul>
+
+</body>
+</html>

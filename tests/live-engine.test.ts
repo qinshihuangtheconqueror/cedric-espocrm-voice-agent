@@ -61,6 +61,7 @@ const audio = (bytes = 480): LiveServerMessage =>
     serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: Buffer.alloc(bytes).toString('base64') } }] } },
   }) as LiveServerMessage;
 const turnComplete = (): LiveServerMessage => ({ serverContent: { turnComplete: true } }) as LiveServerMessage;
+const generationComplete = (): LiveServerMessage => ({ serverContent: { generationComplete: true } }) as LiveServerMessage;
 const interrupted = (): LiveServerMessage => ({ serverContent: { interrupted: true } }) as LiveServerMessage;
 let fcId = 0;
 const toolCall = (...calls: Array<{ name: string; args?: Record<string, unknown> }>): LiveServerMessage =>
@@ -98,8 +99,8 @@ function harness(opts: { toolDelayMs?: number; consentSettleMs?: number; followU
     onBrowserSpeak: () => {},
     onModelCall: () => {},
     onTurnEnd: () => log.push('end'),
-    onServerInterrupted: (h) => {
-      interruptions.push(h);
+    onServerInterrupted: (h, opts) => {
+      interruptions.push(opts?.answerFinished ? `${h}|finished` : h);
       // What DemoSession does on a model-detected barge-in.
       engine.cancelOutput(++epoch, { serverDetected: true });
     },
@@ -296,6 +297,93 @@ describe('LiveVoiceEngine', () => {
     expect(h.log.filter((l) => l === 'end')).toHaveLength(1);
     expect(h.log).toContain('agent:The contacts list is open.');
     expect(h.log.filter((l) => l.startsWith('turn'))).toHaveLength(1);
+  });
+
+  it('a spoken follow-up that ends with generationComplete only (no turnComplete) still closes the turn', async () => {
+    // Sequence recorded from gemini-3.8-live: toolCall, generationComplete, turnComplete, tool
+    // response, spoken follow-up, generationComplete -- and no second turnComplete. The turn used
+    // to stay "active", so the user's next "yes" was handled as a barge-in that cancelled the
+    // save question.
+    const h = harness();
+    await h.engine.start();
+    const done = h.engine.submitText('Change the first name to Jon', 1);
+    h.server.live.emit(toolCall({ name: 'request_save_confirmation' }));
+    h.server.live.emit(generationComplete());
+    h.server.live.emit(turnComplete());
+    await waitUntil(() => h.server.live.toolResponses.length === 1);
+    await sleep(10);
+    expect(h.engine.isTurnActive()).toBe(true);
+    h.server.live.emit(audio());
+    h.server.live.emit(says('First name Jon. Shall I save this contact?'));
+    h.server.live.emit(generationComplete());
+    await done;
+    expect(h.engine.isTurnActive()).toBe(false);
+    expect(h.log.filter((l) => l === 'end')).toHaveLength(1);
+    expect(h.log).toContain('agent:First name Jon. Shall I save this contact?');
+
+    // A trailing turnComplete for that generation, if it does come, closes nothing new.
+    h.server.live.emit(turnComplete());
+    expect(h.log.filter((l) => l === 'end')).toHaveLength(1);
+
+    // The next user turn is a fresh turn, not an interruption of a still-open one.
+    h.engine.submitText('Yes, save it', 1);
+    expect(h.log.at(-1)).toBe('turn2:text:Yes, save it');
+  });
+
+  it("Gemini's `interrupted` for an answer that already ended does not cancel the user's next turn", async () => {
+    // Recorded: after a generationComplete-only answer, the user's "Yes" makes Gemini send
+    // `interrupted` + turnComplete for that finished generation. That used to be handled as a
+    // barge-in: the save question was dropped and the "yes" turn was replaced by an empty one.
+    const h = harness();
+    await h.engine.start();
+    const first = h.engine.submitText('Change the first name to Jon', 1);
+    h.server.live.emit(toolCall({ name: 'request_save_confirmation' }));
+    h.server.live.emit(turnComplete());
+    await waitUntil(() => h.server.live.toolResponses.length === 1);
+    h.server.live.emit(audio(480)); // 10 ms of audio: long finished playing by the next turn
+    h.server.live.emit(says('Shall I save this contact?'));
+    h.server.live.emit(generationComplete());
+    await first;
+    await sleep(450);
+
+    h.engine.submitText('Yes, save it', 1);
+    h.server.live.emit(interrupted());
+    h.server.live.emit(turnComplete());
+    expect(h.interruptions()).toEqual([]);
+    expect(h.engine.isTurnActive()).toBe(false);
+    h.server.live.emit(toolCall({ name: 'confirm_contact_details' }));
+    await waitUntil(() => h.executed.length === 2);
+    expect(h.executed[1]).toEqual({ name: 'confirm_contact_details', transcript: 'Yes, save it', turn: 2 });
+    expect(h.log.filter((l) => l.startsWith('turn'))).toEqual(['turn1:text:Change the first name to Jon', 'turn2:text:Yes, save it']);
+  });
+
+  it('talking over the still-playing audio of a finished answer stops playback as an after-answer interruption', async () => {
+    const h = harness();
+    await h.engine.start();
+    const first = h.engine.submitText('Read it back', 1);
+    h.server.live.emit(toolCall({ name: 'request_save_confirmation' }));
+    h.server.live.emit(turnComplete());
+    await waitUntil(() => h.server.live.toolResponses.length === 1);
+    h.server.live.emit(audio(24_000 * 2 * 3)); // 3 s of audio, generated faster than real time
+    h.server.live.emit(says('First name Jon. Shall I save this contact?'));
+    h.server.live.emit(generationComplete());
+    await first;
+
+    h.engine.pushAudio(loudFrame());
+    h.server.live.emit(interrupted());
+    expect(h.interruptions()).toEqual(['|finished']);
+    expect(h.engine.isTurnActive()).toBe(false);
+  });
+
+  it('generationComplete of the tool-call generation itself does not close the exchange', async () => {
+    const h = harness();
+    await h.engine.start();
+    h.engine.submitText('Open contacts', 1);
+    h.server.live.emit(toolCall({ name: 'open_contacts_list' }));
+    h.server.live.emit(generationComplete());
+    await waitUntil(() => h.server.live.toolResponses.length === 1);
+    expect(h.log).not.toContain('end');
+    expect(h.engine.isTurnActive()).toBe(true);
   });
 
   it('text input commits immediately with the exact text and resolves when the turn ends', async () => {
