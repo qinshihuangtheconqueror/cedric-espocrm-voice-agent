@@ -28,6 +28,21 @@ docker run -d --restart unless-stopped -p 3100:3100 --shm-size=1g \
 - Health check: `GET /health`. Latency summary: `GET /api/metrics`.
 - Fly.io example: `fly launch --no-deploy`, set `internal_port = 3100`, VM `shared-cpu-2x` / 2048 MB, `fly secrets set GEMINI_API_KEY=...`, `fly deploy`.
 
+## Option C — Cloudflare Containers (what the submitted demo uses)
+
+Runs the same Docker image on Cloudflare (Workers Paid plan): a Worker forwards HTTP and the WebSocket to one Durable Object that owns the container.
+
+```bash
+cd cloudflare
+npx wrangler deploy                                   # builds ../Dockerfile and uploads it
+echo -n "$GEMINI_API_KEY" | npx wrangler secret put GEMINI_API_KEY
+```
+
+- Instance: 1 vCPU / 3 GB / 8 GB disk, internet enabled, `MAX_CONCURRENT_SESSIONS=2`; the container sleeps 10 minutes after the last WebSocket closes.
+- **Gemini rejects some regions** ("User location is not supported"; Live then falls back to turn-based). The object is pinned with `locationHint: 'enam'` under a fresh name; verify with the `mode.changed` event after deploy.
+- The Worker strips `Host`, so it passes its own public origin as `WS_ALLOWED_ORIGINS` to the container.
+- A cold start (first visit after idle) takes ~20–40 s; open the link once before sending it.
+
 ## Before you send the link
 
 1. Open it in a fresh browser profile on a different device; click **Start Live Demo**, allow the microphone, say *"Show me how to create a contact."*

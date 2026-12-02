@@ -1,0 +1,19 @@
+{
+  "name": "cedric-voice-agent",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-30",
+  "observability": { "enabled": true },
+  "containers": [
+    {
+      "class_name": "AgentContainer",
+      "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "../Dockerfile" } }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "AGENT", "class_name": "AgentContainer" }]
+  },
+  "exports": {
+    "AgentContainer": { "type": "durable-object", "storage": "sqlite" }
+  }
+}
